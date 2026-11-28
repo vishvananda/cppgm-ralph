@@ -4,6 +4,28 @@ import "../ralph-viz/assignment-layouts.js";
 
 const layout = globalThis.RALPH_ASSIGNMENT_LAYOUT;
 
+test("RustGM stages and costs remain separate from CPPGM in mixed comparisons", () => {
+  const comparison = {
+    runs: [{ layout: "v9" }, { layout: "rustgm" }],
+    through: "pa80",
+    rows: Array.from({ length: 37 }, (_, index) => ({
+      pa: `pa${index + 1}`,
+      runs: [{ status: "complete", cost: 1 }, { status: "complete", cost: 2 }],
+    })),
+  };
+  const rustOnly = layout.comparisonRows(comparison, "rustgm");
+  assert.equal(rustOnly.length, 37);
+  assert.equal(rustOnly.at(-1).label, "RustGM PA37 · Reproducible self-hosting");
+  assert.equal(rustOnly[0].runs[0].status, "not required");
+  assert.equal(rustOnly[0].runs[1].sources[0].title, "Source and tokens");
+  const all = layout.comparisonRows(comparison);
+  assert.equal(all.reduce((sum, row) => sum + row.runs[0].cost, 0), 37);
+  assert.equal(all.reduce((sum, row) => sum + row.runs[1].cost, 0), 74);
+  assert.equal(layout.comparisonThrough("rustgm"), 80);
+  assert.equal(layout.sourcePaForTarget("v9", "rustgm", 1), null);
+  assert.equal(layout.inferLayoutId("v1neon-gemini-4-neon-high"), "rustgm");
+});
+
 test("V5 preserves the V4 sequence and gives optimization a distinct landmark", () => {
   assert.equal(layout.inferLayoutId("v5sol-gpt-6.1-sol-high"), "v5");
   assert.equal(layout.inferLayoutId("custom", "v5"), "v5");

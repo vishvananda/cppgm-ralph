@@ -156,7 +156,8 @@ export function buildSessionIsolationSpawn(command, args, { isolation, cwd = pro
   }
   if (layout && privateWriteSettings?.stateDir) {
     // Preserve read access even when the host state happens to live under /tmp.
-    bwrapArgs.push("--ro-bind-try", privateWriteSettings.stateDir, privateWriteSettings.stateDir);
+    const stateDir = canonicalPath(privateWriteSettings.stateDir);
+    bwrapArgs.push("--ro-bind-try", stateDir, stateDir);
   }
   // File mounts come last, so the private /tmp bind cannot hide an fd prompt.
   for (const { fd, destination } of fdFiles) {

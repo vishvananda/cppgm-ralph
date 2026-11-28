@@ -33,11 +33,15 @@ execution then uses a persistent app-server host for the entire Ralph turn.
 If app-server goal setup fails, Ralph falls back to carrying the same goal in
 the prompt and using `codex exec`.
 
-For Antigravity runs, Ralph uses portable goals instead. It writes the same loop
-objective to `.ralph/<run-name>/current-goal.json`, appends it to the turn
-prompt, exposes Ralph-owned goal tools through the Antigravity SDK bridge, and
-records `ralph.goal` events in the same visualization stream. Ralph still
-advances only after its own configured checks pass and the worktree is clean.
+For Antigravity CLI runs, Ralph submits the objective and turn instructions
+through native `/goal`. Antigravity keeps the turn open across goal
+continuations. Ralph records the goal in the visualization and requires the
+CLI's completion marker before consuming the turn. Ralph then runs its
+configured checks and verifies the worktree is clean before advancing.
+An interrupted turn returns to native goal mode on restart.
+
+The Antigravity SDK bridge uses portable goals saved in
+`.ralph/<run-name>/current-goal.json` and exposes Ralph-owned goal tools.
 
 For Claude runs (`"provider": "claude"`, default model `claude-fable-5`), Ralph
 drives the Claude Code CLI in skip-permissions mode the same way it drives the
@@ -410,7 +414,44 @@ The loop goal is included in the prompt, while Ralph's checks and clean-worktree
 gate determine when the run advances. This provider does not use Codex app-server
 goals.
 
-### Antigravity provider
+### Antigravity CLI provider
+
+Set `"provider": "agy"` to use an installed, authenticated Antigravity CLI.
+Ralph uses `agy` from `PATH` by default. Set `agyPath` or `RALPH_AGY_PATH`
+to use a specific installation. Existing Gemini CLI setups can use their
+Ralph worktree, phase, and check settings with this provider. Conversation IDs
+come from `agy`, so start a new thread when switching providers.
+
+```json
+{
+  "provider": "agy",
+  "model": "gemini-4-neon",
+  "reasoningEffort": "high"
+}
+```
+
+`agy models` lists the model IDs available to your account, including Gemini 4
+Neon, Carbon, Argon, and Hydrogen where offered. An explicit effort suffix such
+as `gemini-4-neon-xhigh` supplies the effort for that model. Ralph resumes saved
+conversations and renders goal and tool activity in the same timeline as its
+other providers. `loopGoalsEnabled: false` sends ordinary prompts.
+
+On Node.js 22 with SQLite support, the viewer and static exporter load
+numbered reads and edit diffs from the local Antigravity conversations.
+Older runs can show these details while their conversation files are available.
+
+The dashboard and PA cost comparison use the CLI's per-turn fresh input,
+cached input, and output tokens. Output already includes thinking. Dollar
+figures are [standard global API list-price estimates](https://cloud.google.com/model-garden/pricing)
+before credits or subscription allowances. The CLI does not provide invoice
+totals or per-model pricing splits for Orchestrator.
+
+Ralph's default `sandboxMode: "danger-full-access"` and
+`approvalPolicy: "never"` select unattended tool approval. A restricted
+sandbox mode requests the CLI's terminal sandbox. Headless turns rely on the
+CLI's permission rules and cannot prompt for approvals.
+
+### Antigravity SDK provider
 
 Set `provider` to `antigravity` to run turns through the Google Antigravity SDK
 bridge in `scripts/antigravity-turn.py`:
@@ -431,6 +472,29 @@ and its dependencies, and `GEMINI_API_KEY` must be set for real SDK runs. The
 bridge accepts `RALPH_ANTIGRAVITY_MOCK_RESPONSE=...` for local plumbing tests
 without SDK dependencies or auth.
 
+### RustGM V1 runs
+
+`scripts/configure-rustgm-v1.py` installs the V1 Sol, Neon and Opus
+profiles and their phase templates beside existing student checkouts. Each
+checkout starts from the same `rustgm-assignments` export with
+`examples/rustgm-v1/AGENTS.md` and `spec.md` committed on top. Pass the
+two pinned commits as `--assignments-revision` and `--scaffold-revision`.
+The generated profiles expect `v1sol`, `v1neon`, and `v1opus` under the
+work directory and separate 200 GiB mounts under `private/rustgm-<name>`.
+
+From each checkout, run `make setup-backend`, `make setup-rust-src`, and
+`make test-upstream` to prepare and verify the locked course inputs. The
+Ralph adapter builds the student compiler once for each check and converts
+the unchanged course suites into counted stage reports. PA37 is one
+integrated acceptance gate that requires the full self-hosting driver.
+Implementation, every-third-checkpoint review, and final audit follow the
+same flow as V9 Sol. The protected-path audit allows student source, Cargo
+metadata, stage notes, and personal fixtures.
+
+Use `assignmentLayout: "rustgm"` for the 37-stage RustGM view. Its
+comparison milestones are independent of CPPGM. A full static export with
+RustGM uses canonical `--through pa80`.
+
 ### Example CPPGM run config
 
 The repo includes an example of the current CPPGM assignment-run setup:
@@ -448,10 +512,11 @@ RALPH_CONFIG=/path/to/cppgm-run.config.json npm run ralph
 ## Config
 
 - `model`
-  Default: `gpt-5.3-codex` for `codex`, `gemini-3.5-flash` for
-  `antigravity`, and `claude-fable-5` for `claude`.
+  Default: `gpt-5.3-codex` for `codex`, `gemini-4-neon` for `agy`,
+  `gemini-3.5-flash` for `antigravity`, and `claude-fable-5` for `claude`.
 - `provider`
-  Default: `codex`. Supported values: `codex`, `unreal`, `antigravity`, `claude`.
+  Default: `codex`. Supported values: `codex`, `unreal`, `strands`, `agy`,
+  `antigravity`, and `claude`.
 - `reasoningEffort`
   Default: `high`
 - `name`

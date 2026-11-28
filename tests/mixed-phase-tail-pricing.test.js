@@ -177,6 +177,48 @@ test("resumed turns reconcile each attempt's provider cost before summing the tu
     JSON.stringify(shape.usage));
 });
 
+test("cached fast usage retains a failed attempt when Neon resumes with live counters", async (t) => {
+  const originalCwd = process.cwd();
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ralph-neon-attempt-"));
+  t.after(async () => {
+    process.chdir(originalCwd);
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const runName = "fixture-gemini-4-neon-xhigh";
+  const model = "gemini-4-neon";
+  await fs.writeFile(path.join(root, "fixture.config.json"), JSON.stringify({
+    name: "fixture", provider: "agy", model, reasoningEffort: "xhigh",
+  }));
+  const eventsDir = path.join(root, ".ralph", runName, "events");
+  await fs.mkdir(eventsDir, { recursive: true });
+  const filePath = path.join(eventsDir, "run.jsonl");
+  const [firstStart, , stopped] = turnEvents(1, "neon-session", model, "2026-11-28T10:00", null);
+  firstStart.event.agentProfile.provider = "agy";
+  stopped.event.type = stopped.eventType = "turn.failed";
+  await writeJsonl(filePath, [firstStart, stopped]);
+
+  process.chdir(root);
+  const serverUrl = pathToFileURL(path.join(originalCwd, "ralph-viz", "server.js"));
+  serverUrl.searchParams.set("neon-attempt-test", String(Date.now()));
+  const { requestHandler } = await import(serverUrl.href);
+  const url = `/api/run/${encodeURIComponent(`${runName}/run`)}?codex=tail&tailTurns=2&usage=fast`;
+  const first = await requestJson(requestHandler, url);
+  assert.equal(first.status, 200);
+  assert.equal(first.body.shapeUsage.usage.total_tokens, 1100);
+
+  const [secondStart, live] = turnEvents(1, "neon-session", model, "2026-11-28T10:01", null);
+  secondStart.event.agentProfile.provider = "agy";
+  live.event.counter_scope = "turn";
+  live.event.counter_id = "resumed-attempt";
+  live.event.usage = { input_tokens: 500, cached_input_tokens: 200, output_tokens: 100, total_tokens: 600 };
+  await fs.appendFile(filePath, `${[secondStart, live].map(JSON.stringify).join("\n")}\n`);
+  const resumed = await requestJson(requestHandler, url);
+  assert.equal(resumed.status, 200);
+  const { usage } = resumed.body.shapeUsage;
+  assert.equal(usage.total_tokens, 1700);
+  assert.ok(Math.abs(usage.cost_usd - (800 * 3 + 700 * 0.15 + 200 * 15) / 1_000_000) < 1e-12);
+});
+
 function turnEvents(turnNumber, threadId, model, minutePrefix, totalCostUsd) {
   const usage = {
     input_tokens: 1000,

@@ -157,6 +157,7 @@ test("phases can alternate Fable and Luna with sparse checkpoint reviews", async
   for (const turn of claudeTurns) {
     assert.ok(turn.args.includes("claude-fable-5"));
     assert.ok(turn.args.includes("xhigh"));
+    assert.ok(turn.args.includes("--include-partial-messages"));
   }
   const codexTurns = trace.filter((entry) => entry.provider === "codex");
   assert.equal(codexTurns.length, 5);
@@ -178,6 +179,12 @@ test("phases can alternate Fable and Luna with sparse checkpoint reviews", async
   assert.equal(state.checkpointReview, null);
   assert.equal(state.threadAgent.provider, "claude");
   assert.equal(state.threadAgent.model, "claude-fable-5");
+  const firstTurnUsage = readJsonLines(path.join(stateDir, "events", "run.jsonl"))
+    .filter((record) => record.turnNumber === 1 && record.eventType === "codex.session.token_count")
+    .map(({ event }) => [
+      event.usage.input_tokens, event.usage.output_tokens, event.usage.reasoning_output_tokens,
+    ]);
+  assert.deepEqual(firstTurnUsage, [[10, 2, 0], [10, 200, 180], [10, 200, 180]]);
 
   const codexSessions = path.join(root, "codex-sessions");
   const claudeProjects = path.join(root, "claude-projects");
@@ -216,20 +223,28 @@ for await (const chunk of process.stdin) input += chunk;
 const args = process.argv.slice(2);
 fs.appendFileSync(paths.tracePath, JSON.stringify({ provider: "claude", args, input }) + "\\n");
 const emit = (event) => process.stdout.write(JSON.stringify(event) + "\\n");
-const usage = { input_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 2 };
+const initialUsage = { input_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 2 };
+const outputUsage = { output_tokens: 200, output_tokens_details: { thinking_tokens: 180 } };
+const usage = { ...initialUsage, ...outputUsage };
 emit({ type: "system", subtype: "init", session_id: "claude-thread" });
+emit({ type: "stream_event", event: { type: "message_start", message: { id: "message" } } });
 emit({
   type: "assistant",
+  request_id: "request",
   session_id: "claude-thread",
   message: {
     id: "message",
     model: "claude-fable-5",
     role: "assistant",
     stop_reason: "end_turn",
-    usage,
+    usage: initialUsage,
     content: [{ type: "text", text: "fixture turn complete" }],
   },
 });
+const delta = { type: "stream_event", event: { type: "message_delta", usage: outputUsage } };
+emit({ ...delta, parent_tool_use_id: "subagent-tool", api_message_id: "child-message" });
+emit(delta);
+emit({ ...delta, api_message_id: "message" });
 emit({ type: "result", subtype: "success", is_error: false, result: "done", session_id: "claude-thread", usage });
 `;
 }

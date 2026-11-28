@@ -122,6 +122,9 @@ function parseArgs(argv) {
     model: run.model ?? inferModelFromSpec(run.spec),
     layout: inferAssignmentLayoutFromSpec(run.spec, options.workDir),
   }));
+  if (!argv.includes("--through") && options.runs.some(run => run.layout === "rustgm")) {
+    options.throughNumber = ASSIGNMENT_LAYOUT.comparisonThrough("rustgm");
+  }
   options.nativeThroughNumber = options.throughNumber >= 14
     ? Math.max(options.throughNumber, 30)
     : options.throughNumber;
@@ -361,27 +364,7 @@ function estimateCost(usage, model) {
 }
 
 function estimateComponentCost(usage, model) {
-  const normalized = normalizeUsage(usage) ?? emptyUsage();
-  // Claude's per-turn total_cost_usd is authoritative only for Anthropic-hosted
-  // models. Third-party models routed through Claude Code are priced from a
-  // generic fallback rate card, so they must come from our own rate card.
-  const trustedProviderCost = MODEL_PRICING.providerCost(normalized, model);
-  if (trustedProviderCost != null) {
-    return trustedProviderCost;
-  }
-  const rates = model ? DEFAULT_RATES[model] : null;
-  if (!rates) {
-    // No rate card and no trusted provider figure: nothing better is available.
-    return normalized.cost_usd ?? 0;
-  }
-  const cached = Math.min(normalized.cached_input_tokens, normalized.input_tokens);
-  const uncached = Math.max(0, normalized.input_tokens - cached);
-  return (
-    (uncached * rates.input +
-      cached * rates.cachedInput +
-      normalized.output_tokens * rates.output) /
-    1_000_000
-  );
+  return MODEL_PRICING.estimateCost(usage, model) ?? 0;
 }
 
 function eventThreadId(record) {
@@ -966,10 +949,10 @@ function readRunEventUsageIntoTurns(events, byTurn) {
     }
   }
 
-  // turn.completed records back-fill turns with no other usage source and
-  // carry the provider-reported cost (Claude's total_cost_usd) for the turn.
+  // Terminal records back-fill turns with no other usage source and carry
+  // provider-reported costs where available.
   for (const record of events) {
-    if (record.eventType !== "turn.completed" || !record.event?.usage) {
+    if (!["turn.completed", "turn.failed"].includes(record.eventType) || !record.event?.usage) {
       continue;
     }
     const slot = slotFor(record);
@@ -977,10 +960,10 @@ function readRunEventUsageIntoTurns(events, byTurn) {
       continue;
     }
     const usage = normalizeUsage(record.event.usage);
-    if (tokenTouched.has(slot.key) || hasUsage(slot.usage)) {
+    if (tokenTouched.has(slot.key)) {
       slot.usage = usageWithCompletedCost(slot.usage, usage);
       tokenTouched.add(slot.key);
-    } else if (!tokenTouched.has(slot.key) && !hasUsage(slot.usage)) {
+    } else {
       slot.usage = addUsage(slot.usage, usage);
     }
   }
@@ -1566,7 +1549,8 @@ function buildComparison(options, summaries) {
   ).slice(0, options.throughNumber);
   for (const [runIndex, run] of comparison.runs.entries()) {
     run.total = totalSummary(
-      displayRows.map((row) => row.runs[runIndex]).filter(Boolean),
+      (run.layout.id === "rustgm" ? rows : displayRows)
+        .map((row) => row.runs[runIndex]).filter(Boolean),
     );
   }
   return comparison;
@@ -1603,6 +1587,10 @@ function renderMarkdown(comparison) {
   for (const row of rows) {
     const cells = [row.pa];
     for (const summary of row.runs) {
+      if (!summary) {
+        cells.push("—", "—", "—", "—", "—");
+        continue;
+      }
       cells.push(
         summary.turns.length,
         hhhmmss(summary.durationMs),

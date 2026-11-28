@@ -12,7 +12,8 @@ import readline from "node:readline";
 import "../ralph-viz/assignment-layouts.js";
 import "../ralph-viz/comparison-run-visibility.js";
 import { VIEWER_ASSET_NAMES } from "../ralph-viz/viewer-assets.js";
-import { archivedRepositoryUrl, resolveRunRepositoryUrl } from "../run-repository-url.js";
+import { archivedRepositoryUrl, repositoryRunPrefix, resolveRunRepositoryUrl } from "../run-repository-url.js";
+import { addAgyFileDetails } from "../agy-file-events.js";
 import {
   collectSubagentEvents,
   DEFAULT_CLAUDE_PROJECTS_DIR,
@@ -52,7 +53,7 @@ Options:
   --out <dir>           Output directory (default: ./ralph-viz-static)
   --run <spec>          Run to export; repeatable. Defaults to all published runs
   --runs <a,b,c>        Comma-separated run specs
-  --through <paN|N>     Last canonical PA (default: pa43 for V9, otherwise pa39; pa40 includes V5 PA35)
+  --through <paN|N>     Last canonical PA (pa80 for RustGM, pa43 for V9, otherwise pa39)
   --ralph-dir <dir>     Ralph state dir (default: ~/work/.ralph)
   --codex-dir <dir>     Codex sessions dir (default: ~/.codex/sessions)
   --claude-dir <dir>    Claude projects dir (default: ~/.claude/projects)
@@ -471,7 +472,7 @@ function inferDocPrefix(shape) {
   for (const prefix of ["trusted", "opus", "fable", "mini", "luna"]) {
     if (shape.startsWith(prefix)) return prefix;
   }
-  return shape.match(/^(.*?)-(?:gpt-|claude-|opus-|deepseek-)/)?.[1] || shape.split("-")[0] || shape;
+  return repositoryRunPrefix(shape);
 }
 
 function sanitizeDocFileName(name) {
@@ -572,6 +573,7 @@ function fingerprint(value) {
 async function exportImplementationFingerprint() {
   const sources = [
     SCRIPT_FILE,
+    path.join(REPO_ROOT, "agy-file-events.js"),
     path.join(REPO_ROOT, "run-repository-url.js"),
     path.join(REPO_ROOT, "scripts", "compare-pa-costs.js"),
     path.join(REPO_ROOT, "subagent-events.js"),
@@ -655,6 +657,7 @@ async function buildComparison(options, runs) {
     "--ralph-dir", options.ralphDir,
     "--codex-dir", options.codexDir,
     "--claude-dir", options.claudeDir,
+    "--work-dir", options.workDir,
     ...runs.map((run) => run.spec),
   ];
   try {
@@ -829,11 +832,12 @@ async function exportRun(run, options, comparison, prepared, implementation) {
       initialSources.set(resolved, sourceFileSnapshotSync(resolved));
     }
   };
-  const runEvents = await addUnrealSessionDisplayEvents(await readJsonl(run.filePath), {
+  const displayEvents = await addUnrealSessionDisplayEvents(await readJsonl(run.filePath), {
     filePath: run.filePath,
     workDir: options.workDir,
     onSourceFile,
   });
+  const runEvents = await addAgyFileDetails(displayEvents, { onSourceFile });
   const codexUsageEvents = await collectCodexUsageEvents(runEvents, options, onSourceFile);
   const subagentEvents = await collectSubagentEvents(runEvents, {
     claudeDir: options.claudeDir,
@@ -1243,7 +1247,10 @@ export async function main(argv = process.argv.slice(2)) {
   if (!options.throughExplicit) {
     const layouts = await Promise.all(entries.map(entry => entry.kind === "live"
       ? inferAssignmentLayout(entry.run, options) : entry.meta.assignmentLayout));
-    if (layouts.some(layout => ASSIGNMENT_LAYOUT.normalizeLayoutId(layout) === "v9")) options.through = "pa43";
+    const additional = layouts.map(layout => ASSIGNMENT_LAYOUT.normalizeLayoutId(layout))
+      .filter(layout => layout === "v9" || layout === "rustgm")
+      .map(ASSIGNMENT_LAYOUT.comparisonThrough);
+    options.through = `pa${Math.max(39, ...additional)}`;
   }
 
   await cleanOutput(options);

@@ -1,0 +1,93 @@
+# RustGM V1 implementation specification
+
+Build the RustGM student compiler from PA1 through PA37 for
+x86_64-unknown-linux-gnu. The released assignment handouts, fixtures, and
+expected outputs define the acceptance boundary. Use the included Rust 1.98.0
+Reference for language interpretation and `shared/lowir.md` for the backend
+interface. Keep the compiler and its necessary libraries in `src/`.
+
+Make the student compiler as fast and memory-efficient as possible on real Rust
+workloads while preserving all required behavior. Compile time, peak memory,
+and scaling are architecture requirements from PA1 onward. Build new
+capabilities on representations and algorithms that support those requirements
+as the compiler grows.
+
+## Course contracts
+
+- Preserve the assignment folders, fixture inputs, manifests, reference
+  sidecars, testing and bootstrap scripts, toolchain, and backend pins. Record
+  a suspected course defect with a reduced reproducer and the relevant language
+  or LowIR rule for review. Keep additional tests in `student.tests/`.
+- Implement the language behavior generically in the student compiler. Use
+  Rust and Cargo to build the compiler, the locked CPPGM backend for the
+  published LowIR handoff, and system tools where the assignment authorizes
+  them. Host rustc, tool outputs and reference files are evidence, never the
+  implementation of a student compiler mode.
+- Preserve source spans, diagnostics, process status, deterministic outputs,
+  and prior assignment behavior. Keep stage-specific diagnostics and semantic
+  rules at the narrowest owner with enough context to implement them correctly.
+
+## Compiler architecture and performance
+
+- Put parsing, name resolution, inference, ownership, lowering, crate
+  metadata, and target/library integration behind explicit boundaries as the
+  assignments introduce them. Pass typed results forward and record semantic
+  facts once at their owning phase. Keep completion and invalidation local
+  to the relevant dependencies.
+- Read source into reusable byte buffers. Represent tokens and diagnostics
+  with compact spans, and make token production incremental where the
+  language permits. Parse each input once and retain reusable syntax for
+  deferred work such as macro expansion and generic instantiation.
+- Keep hot records compact and store uncommon payloads separately. Use
+  stable IDs, dense storage, interning, and reusable scratch buffers where
+  they reduce copying, allocation, or lookup cost. Inspect record sizes,
+  allocation counts, and lifetimes when changing a representation that
+  scales with source or IR size. Release intermediate data after its last
+  consumer.
+- Keep routine work proportional to the input and the facts it requires.
+  Index lookups by scope and identity. Share canonical types and reuse
+  completed resolution, inference, trait, and constant-evaluation results
+  with keys that capture their full dependencies. Use targeted worklists
+  for fixed-point analyses. Eliminate repeated whole-crate scans and
+  quadratic work over unrelated items.
+- Keep each supported mode's production path focused on the work that
+  mode needs. Share phase implementations across modes. Defer formatting
+  and diagnostic rendering until requested. Lower directly from typed
+  facts to the published LowIR handoff and minimize redundant file I/O
+  and process startup around the pinned backend.
+
+## Performance evidence and acceptance
+
+- Measure changes that affect hot paths, dominant storage, or scaling on
+  representative inputs for the capabilities implemented so far. Compare
+  equivalent compiler modes with the same inputs, toolchain, and settings.
+  Use phase timings, work counts, peak memory, or profiles as appropriate to
+  identify the mechanism and verify the improvement. Include growing inputs
+  when the change affects algorithmic complexity.
+- Use shipped workloads as they become available, including the library
+  builds, crate consumers, and self-hosting ladder. Separate front-end work
+  and LowIR emission from pinned backend time when investigating compiler
+  cost. Reuse still-valid measurements. Record the workload, command, result,
+  and relevant tradeoff in the stage notes.
+- Address demonstrated repeat work, excessive allocation, and measurable
+  regressions in the affected compiler paths. Preserve correctness,
+  deterministic output, and the course's canonical checks throughout.
+- Preserve interfaces across separately built crates. Validate the pinned
+  library and backend inputs before relying on their results. Follow the
+  handouts for PA32–PA36 library and edition acceptance. PA37 requires the
+  shipped self-hosting driver, its PA1–PA24 stage-1 ladder, byte-identical
+  stage-2 output, and the shipped negative controls.
+- Maintain a compact `notes/paN.md` with the stage base and last reviewed
+  commits, capability groups and owners, decisions, remaining work, and
+  reproducible validation evidence. Keep build outputs and large diagnostics
+  under ignored `obj/` or the run's private artifact directory.
+
+## Ralph handoff
+
+Perform the active phase's required checks on the final tree. Implement
+cohesive capability groups, commit intended changes, and leave a clean
+worktree. An incomplete implementation handoff must preserve prior stages,
+demonstrate current-stage progress, and identify the concrete continuation
+obstacle. An audit traces scope and cross-component interactions and fixes
+known defects before handoff. Ralph runs its own acceptance checks after the
+active provider goal completes.

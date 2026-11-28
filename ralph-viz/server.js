@@ -27,9 +27,11 @@ import {
 } from "../subagent-events.js";
 import { addUnrealSessionDisplayEvents } from "../unreal-session-events.js";
 import { compactRunUsageEvent } from "../run-usage-events.js";
-import { codexCommandCompletionEvent } from "../codex-session-events.js";
+import { CodexSessionConverter, extractToolCommandBatch, extractToolExecCommandEntries } from "../codex-session-events.js";
 import { augmentSourceResponsibilityProgress } from "./source-responsibilities.js";
 import { archivedRepositoryUrl, resolveRunRepositoryUrl } from "../run-repository-url.js";
+import { AGY_DEFAULT_MODEL, agyModelEffort } from "../agy-events.js";
+import { addAgyFileDetails } from "../agy-file-events.js";
 
 const ROOT_DIR = process.cwd();
 const RALPH_DIR = path.join(ROOT_DIR, ".ralph");
@@ -63,9 +65,9 @@ const RUN_USAGE_CACHE_VERSION = 31;
 const COMPARE_PA_COSTS_CACHE_VERSION = 4;
 const RUN_USAGE_CACHE_DIR = "usage-cache";
 const RUN_STRUCTURE_CACHE_VERSION = 2;
-const CODEX_SESSION_WINDOW_CACHE_VERSION = 21;
+const CODEX_SESSION_WINDOW_CACHE_VERSION = 22;
 const CODEX_SESSION_WINDOW_CACHE_DIR = "session-window-cache";
-const CODEX_SESSION_PROGRESS_CACHE_VERSION = 22;
+const CODEX_SESSION_PROGRESS_CACHE_VERSION = 23;
 const CODEX_SESSION_PROGRESS_CACHE_DIR = "session-progress-cache";
 const FILE_CHANGE_DIFF_MERGE_WINDOW_MS = 30 * 1000;
 const RALPH_DEFAULT_MODEL = "gpt-5.3-codex";
@@ -109,13 +111,13 @@ async function listFiles() {
   try {
     const dirs = await fs.readdir(RALPH_DIR, { withFileTypes: true });
     for (const dir of dirs) {
-      if (!dir.isDirectory()) continue;
+      if (!dir.isDirectory() && !dir.isSymbolicLink()) continue;
       const eventsDir = path.join(RALPH_DIR, dir.name, "events");
       let files;
       try {
         files = await fs.readdir(eventsDir, { withFileTypes: true });
       } catch (e) {
-        if (e?.code === "ENOENT") continue;
+        if (e?.code === "ENOENT" || e?.code === "ENOTDIR") continue;
         throw e;
       }
       const jsonls = files.filter(f => f.isFile() && f.name.endsWith(".jsonl"));
@@ -430,7 +432,7 @@ async function appendLatestThreadUsageEvents(events) {
     if (!latest) {
       continue;
     }
-    const latestExisting = latestTokenUsageForThread(events, threadId);
+    const latestExisting = latestSessionTokenUsageForThread(events, threadId);
     if (latestExisting && !usageDominates(usage, latestExisting)) {
       continue;
     }
@@ -462,11 +464,12 @@ function latestEventForThread(events, threadId) {
   return latest;
 }
 
-function latestTokenUsageForThread(events, threadId) {
+function latestSessionTokenUsageForThread(events, threadId) {
   let latest = null;
   for (const event of events) {
     if (
       event.eventType !== "codex.session.token_count" ||
+      event.event?.counter_scope === "turn" ||
       eventThreadId(event) !== threadId ||
       !event.event?.usage
     ) {
@@ -1012,8 +1015,8 @@ function normalizeRunAsyncCommandChains(events) {
 }
 
 function normalizedEventCommand(command, toolSource = command) {
-  const commands = extractToolExecCommands(toolSource);
-  return commands.length === 1 ? commands[0] : String(command ?? "");
+  const commands = extractToolExecCommandEntries(toolSource);
+  return commands.length === 1 ? commands[0].command : String(command ?? "");
 }
 
 function asyncRecordMapKey(record, value) {
@@ -1218,7 +1221,7 @@ async function readFastShapeUsage(shape, fileBase, events, usageMode) {
       for (const threadId of selectedThreadIds) {
         seenThreadIds.add(threadId);
         const usage = await readCodexThreadUsageFast(threadId) ??
-          latestTokenUsageForThread(events, threadId);
+          latestSessionTokenUsageForThread(events, threadId);
         if (hasTokenUsage(usage)) {
           const previous = threadUsageById.get(threadId);
           if (latestTurnThreadIds.has(threadId)) {
@@ -1254,10 +1257,12 @@ async function readFastShapeUsage(shape, fileBase, events, usageMode) {
     );
     summary.turnDurations = mergeTurnDurationEntriesMax(summary.turnDurations, liveTurnDurations);
     if (usageMode !== "skip") {
+      // Turn-scoped counters reset on resume. Reconcile them with terminal
+      // records by attempt instead of treating them as a session total.
       summary.turnUsages = mergeTurnUsageEntriesMax(
         summary.turnUsages,
         turnUsageEntriesFromEvents(events.filter((event) =>
-          event.eventType !== "codex.session.token_count")),
+          event.eventType !== "codex.session.token_count" || event.event?.counter_scope === "turn")),
       );
       summary.turnUsages = addLiveUsageDeltaToLatestTurn(
         summary.turnUsages,
@@ -2266,13 +2271,18 @@ function threadModelById(events) {
 function turnCompletedUsageByThread(events) {
   const totals = new Map();
   for (const event of events) {
-    if (event.eventType !== "turn.completed" || !event.event?.usage) {
+    if (!isTerminalUsageRecord(event)) {
       continue;
     }
     const threadId = eventThreadId(event) ?? "";
     totals.set(threadId, addUsage(totals.get(threadId), event.event.usage));
   }
   return totals;
+}
+
+function isTerminalUsageRecord(record) {
+  return (record.eventType === "turn.completed" || record.eventType === "turn.failed") &&
+    Boolean(record.event?.usage);
 }
 
 function usageFromTokenEventsByThread(events) {
@@ -2372,7 +2382,7 @@ function usageFromEventsByTurn(events) {
   }
 
   for (const event of events) {
-    if (event.eventType === "turn.completed" && event.event?.usage) {
+    if (isTerminalUsageRecord(event)) {
       const turn = usageSlotFor(event);
       if (turn == null) {
         continue;
@@ -3314,7 +3324,7 @@ function usageFromVizEvents(events) {
 
   let total = emptyUsage();
   for (const event of events) {
-    if (event.eventType === "turn.completed" && event.event?.usage) {
+    if (isTerminalUsageRecord(event)) {
       total = addUsage(total, event.event.usage);
     }
     if (event.eventType === "finished" && event.event?.value?.usageMetadata) {
@@ -3806,9 +3816,11 @@ async function readRalphConfigDescriptor(configPath) {
   const provider = sliceNormalizeProvider(fileConfig.provider);
   const model = String(
     fileConfig.model ??
-      (provider === "antigravity" ? RALPH_DEFAULT_ANTIGRAVITY_MODEL : RALPH_DEFAULT_MODEL),
+      (provider === "agy" ? AGY_DEFAULT_MODEL :
+        provider === "antigravity" ? RALPH_DEFAULT_ANTIGRAVITY_MODEL : RALPH_DEFAULT_MODEL),
   );
-  const reasoningEffort = String(fileConfig.reasoningEffort ?? RALPH_DEFAULT_REASONING_EFFORT);
+  const reasoningEffort = String((provider === "agy" ? agyModelEffort(model) : null) ??
+    fileConfig.reasoningEffort ?? RALPH_DEFAULT_REASONING_EFFORT);
   const name = String(
     fileConfig.name ??
       sliceDeriveLegacyName(fileConfig.workdir) ??
@@ -4198,7 +4210,7 @@ function sliceNormalizeTestSubsetList(value) {
 
 function sliceNormalizeProvider(value) {
   const provider = String(value ?? "").trim().toLowerCase();
-  return provider === "antigravity" ? "antigravity" : "codex";
+  return ["agy", "antigravity"].includes(provider) ? provider : "codex";
 }
 
 function sliceParseBoolean(value, fallback) {
@@ -4731,7 +4743,7 @@ function needsCodeModeBatchUpgrade(item) {
     return false;
   }
   const source = item?.raw?.input;
-  return typeof source === "string" && extractToolCommandBatch(source, {}).length > 1;
+  return typeof source === "string" && extractToolCommandBatch(source).length > 1;
 }
 
 function hasUnresolvedCommandMapping(command) {
@@ -5334,12 +5346,14 @@ function codexSessionProgressCachePath(filePath) {
 
 export async function scanCodexSessionProgressObservations(filePath, startOffset = 0, scanState = {}) {
   const observations = [];
-  const callsById = new Map(scanState.calls ?? []);
-  const commandsBySessionId = new Map(scanState.sessions ?? []);
-  const sessionIdsByStoreKey = new Map(scanState.stores ?? []);
+  const converter = new CodexSessionConverter();
+  converter.functionCallsByCallId = new Map(scanState.calls ?? []);
+  converter.commandsByCallId = new Map([...converter.functionCallsByCallId].map(([id, call]) => [id, call.command]));
+  converter.commandsBySessionId = new Map(scanState.sessions ?? []);
+  converter.sessionIdsByStoreKey = new Map(scanState.stores ?? []);
+  converter.pendingUnorderedCallId = scanState.pendingUnorderedCallId ?? null;
   const testCommands = TEST_COMMAND_PROVENANCE.createTracker(scanState.logs ?? []);
   let scope = scanState.scope ?? "";
-  const commandContext = { commandsBySessionId, sessionIdsByStoreKey };
   let offset = Math.max(0, startOffset);
   async function* completeLines() {
     let pending = "";
@@ -5364,90 +5378,62 @@ export async function scanCodexSessionProgressObservations(filePath, startOffset
       try { const context = JSON.parse(line); scope = context.payload?.turn_id ?? scope; } catch {}
       continue;
     }
-    if (!line || !line.includes('"type":"response_item"')) {
-      continue;
-    }
-    const isFunctionCallLine =
-      line.includes('"function_call"') ||
-      line.includes('"custom_tool_call"') ||
-      line.includes('"function_call_output"') ||
-      line.includes('"custom_tool_call_output"');
-    if (!isFunctionCallLine) {
-      continue;
-    }
+    const nativeCompletion = converter.pendingUnorderedCallId != null &&
+      line.includes('"type":"CommandExecution"') && line.includes('"type":"item_completed"');
+    const toolRecord = line.includes('"type":"response_item"') &&
+      /"type":"(?:function_call|custom_tool_call)(?:_output)?"/.test(line);
+    if (!nativeCompletion && !toolRecord) continue;
     let record;
     try {
       record = JSON.parse(line);
     } catch (_) {
       continue;
     }
-    const payload = record.payload;
-    if (payload?.type === "function_call" || payload?.type === "custom_tool_call") {
-      if (payload.call_id) {
-        const args = parseFunctionCallArgs(payload);
-        callsById.set(payload.call_id, {
-          name: payload.name,
-          args,
-          command: formatFunctionCall(payload, args, commandContext),
-          batchCommands: payload.name === "exec" && typeof args?.input === "string"
-            ? extractToolCommandBatch(args.input, commandContext)
-            : [],
-        });
-      }
+    const event = converter.convert(record);
+    if (event?.type !== "item.completed" || event.item?.type !== "command_execution") continue;
+    const item = event.item;
+    const call = converter.functionCallsByCallId.get(record.payload.call_id);
+    const commands = call?.batchCommands?.length > 1 ? call.batchCommands : [item.command];
+    // Even silent or redirected commands establish provenance for a later log read.
+    if (item.batch_outputs_unordered) {
+      testCommands.sources(commands.join("\n"), scope);
       continue;
     }
-    if (
-      payload?.type !== "function_call_output" &&
-      payload?.type !== "custom_tool_call_output"
-    ) {
-      continue;
+
+    const completed = item.batch_commands ?? (commands.length === 1 ? [{
+      command: item.command, output: item.aggregated_output, exit_code: item.exit_code,
+    }] : []);
+    for (const part of completed) {
+      const info = TEST_COMMAND_PROVENANCE.executionCommand(part.command);
+      if (info?.kind !== "inception" || !Number.isInteger(part.exit_code)) continue;
+      const observation = progressObservationFromSessionOutput(part.output,
+        record.timestamp, info.command, part.exit_code);
+      if (observation) observations.push(observation);
     }
-    const call = callsById.get(payload.call_id) ?? null;
-    const parentSessionId = functionCallParentSessionId(call, commandContext);
-    const parentCommand = parentSessionId ? commandsBySessionId.get(parentSessionId) : null;
-    const sessionId = parseRunningSessionId(payload.output);
-    if (sessionId && (parentCommand || call?.command)) {
-      commandsBySessionId.set(sessionId, parentCommand ?? call.command);
-    }
-    const sessionStoreKey = functionCallSessionStoreKey(call);
-    if (sessionId && sessionStoreKey) {
-      sessionIdsByStoreKey.set(sessionStoreKey, sessionId);
-    }
-    const commands = call?.batchCommands?.length
-      ? call.batchCommands
-      : [parentCommand ?? call?.command ?? ""];
-    if (commands.some(command => TEST_COMMAND_PROVENANCE.executionCommand(command)?.kind === "inception")) {
-      const batch = buildCommandBatch(commands, payload.output);
-      const completed = batch ?? (commands.length === 1 ? [{ command: commands[0], output: payload.output,
-        exit_code: parseFunctionOutputExitCode(payload.output, commands[0]) }] : []);
-      for (const part of completed) {
-        const info = TEST_COMMAND_PROVENANCE.executionCommand(part.command);
-        if (info?.kind !== "inception" || !Number.isInteger(part.exit_code)) continue;
-        const observation = progressObservationFromSessionOutput(commandOutputText(part.output),
-          record.timestamp, info.command, part.exit_code);
+
+    const outputs = call?.nativeCompletions
+      ? completed.map(part => ({
+          sources: testCommands.sources(part.command, scope),
+          output: part.output,
+        }))
+      : [{ sources: testCommands.sources(commands.join("\n"), scope), output: item.aggregated_output }];
+    for (const result of outputs) {
+      if (!/TEST SUMMARY|ALL TESTS PASSED SUCCESSFULLY|: (?:PASS|FAIL) \(|: FAIL after |MATCH |mismatch:/.test(result.output)) continue;
+      for (const evidence of TEST_COMMAND_PROVENANCE.outputEvidence(result.sources, result.output)) {
+        const observation = progressObservationFromSessionOutput(evidence.output, record.timestamp, evidence.command);
         if (observation) observations.push(observation);
       }
     }
-    // Even silent/redirected commands establish provenance for a later log read.
-    const sources = testCommands.sources(commands.join("\n"), scope);
-    if (
-      !line.includes("TEST SUMMARY") &&
-      !line.includes("ALL TESTS PASSED SUCCESSFULLY") &&
-      !line.includes(": PASS (") &&
-      !line.includes(": FAIL (") &&
-      !line.includes(": FAIL after ") && !line.includes("MATCH ") && !line.includes("mismatch:")
-    ) {
-      continue;
-    }
-    for (const evidence of TEST_COMMAND_PROVENANCE.outputEvidence(sources, commandOutputText(payload.output))) {
-      const observation = progressObservationFromSessionOutput(evidence.output, record.timestamp, evidence.command);
-      if (observation) {
-        observations.push(observation);
-      }
-    }
   }
-  Object.assign(scanState, { calls: [...callsById].slice(-64), sessions: [...commandsBySessionId].slice(-128),
-    stores: [...sessionIdsByStoreKey].slice(-128), logs: testCommands.entries(), scope, offset });
+  Object.assign(scanState, {
+    calls: [...converter.functionCallsByCallId].slice(-64),
+    sessions: [...converter.commandsBySessionId].slice(-128),
+    stores: [...converter.sessionIdsByStoreKey].slice(-128),
+    pendingUnorderedCallId: converter.pendingUnorderedCallId,
+    logs: testCommands.entries(),
+    scope,
+    offset,
+  });
   return observations;
 }
 
@@ -5969,10 +5955,7 @@ function buildCodexSessionReadContext(threadId, resolveTurnNumber) {
   return {
     threadId,
     resolveTurnNumber,
-    commandsByCallId: new Map(),
-    functionCallsByCallId: new Map(),
-    commandsBySessionId: new Map(),
-    sessionIdsByStoreKey: new Map(),
+    converter: new CodexSessionConverter(),
     tokenBaseline: null,
     tokenBaselineEmitted: false,
   };
@@ -6241,13 +6224,19 @@ function compactConvertedSessionEvent(record, outputLimit = CODEX_SESSION_OUTPUT
     if (compactItem.session_id == null && sessionId != null) {
       compactItem.session_id = sessionId;
     }
-    if (!Number.isFinite(compactItem.exit_code) && Number.isFinite(exitCode)) {
+    if (!compactItem.batch_outputs_unordered && !Number.isFinite(compactItem.exit_code) && Number.isFinite(exitCode)) {
       compactItem.exit_code = exitCode;
     }
     compactItem.aggregated_output = truncateSessionOutput(
       commandOutputText(compactItem.aggregated_output),
       outputLimit,
     );
+  }
+  if (Array.isArray(compactItem.batch_commands)) {
+    compactItem.batch_commands = compactItem.batch_commands.map(part => ({
+      ...part,
+      output: truncateSessionOutput(part.output, outputLimit),
+    }));
   }
   if (Array.isArray(compactItem.changes)) {
     compactItem.changes = compactItem.changes.map((change) => {
@@ -6519,224 +6508,17 @@ async function walkSessions(directory, matches, threadId, depth) {
 }
 
 function convertCodexSessionRecord(record, context) {
-  if (!record || typeof record !== "object") {
-    return null;
+  const event = context.converter.convert(record);
+  if (!event) return null;
+  const recordedAt = record.timestamp ?? new Date().toISOString();
+  if (event.item?.type === "file_change" && !event.item.raw?.call_id) {
+    event.item.id = `patch-${recordedAt}`;
   }
-  const recordContext = {
-    recordedAt: record.timestamp ?? new Date().toISOString(),
+  return buildVizRecord({
+    recordedAt,
     threadId: context.threadId,
     turnNumber: context.resolveTurnNumber(record.timestamp),
-    commandsByCallId: context.commandsByCallId,
-    functionCallsByCallId: context.functionCallsByCallId,
-    commandsBySessionId: context.commandsBySessionId,
-    sessionIdsByStoreKey: context.sessionIdsByStoreKey,
-  };
-
-  if (record.type === "event_msg") {
-    return convertCodexEventMessage(record.payload, recordContext);
-  }
-  if (record.type === "response_item") {
-    return convertCodexResponseItem(record.payload, recordContext);
-  }
-  return null;
-}
-
-function convertCodexEventMessage(payload, context) {
-  if (!payload || typeof payload !== "object") {
-    return null;
-  }
-  const commandCompletion = codexCommandCompletionEvent(payload);
-  if (commandCompletion) {
-    return buildVizRecord(context, commandCompletion.type, commandCompletion);
-  }
-  // The same assistant text is also present as a response_item message, which
-  // carries the shape the viewer already understands.
-  if (payload.type === "token_count" && payload.info?.total_token_usage) {
-    return buildVizRecord(context, "codex.session.token_count", {
-      type: "codex.session.token_count",
-      usage: payload.info.total_token_usage,
-      raw: payload,
-    });
-  }
-  if (payload.type === "task_complete") {
-    return buildVizRecord(context, "codex.task_complete", {
-      type: "codex.task_complete",
-      durationMs: Number(payload.duration_ms ?? 0),
-      raw: payload,
-    });
-  }
-  if (payload.type === "thread_goal_updated") {
-    return buildVizRecord(context, "codex.thread_goal_updated", {
-      type: "codex.thread_goal_updated",
-      timeUsedSeconds: Number(payload.goal?.timeUsedSeconds ?? 0),
-      raw: payload,
-    });
-  }
-  if (payload.type === "patch_apply_end" && payload.changes) {
-    return buildVizRecord(context, "item.completed", {
-      type: "item.completed",
-      item: {
-        id: payload.call_id ?? `patch-${context.recordedAt}`,
-        type: "file_change",
-        status: payload.status ?? (payload.success ? "completed" : "failed"),
-        changes: Object.entries(payload.changes).map(([filePath, change]) => ({
-          kind: change?.type ?? "update",
-          path: filePath,
-          diff: change?.unified_diff ?? "",
-          movePath: change?.move_path ?? null,
-        })),
-        raw: payload,
-      },
-    });
-  }
-  return null;
-}
-
-function convertCodexResponseItem(payload, context) {
-  if (!payload || typeof payload !== "object") {
-    return null;
-  }
-  if (payload.type === "function_call" || payload.type === "custom_tool_call") {
-    const args = parseFunctionCallArgs(payload);
-    const command = formatFunctionCall(payload, args, context);
-    if (payload.call_id) {
-      const batchCommands = payload.name === "exec" && typeof args?.input === "string"
-        ? extractToolCommandBatch(args.input, context)
-        : [];
-      context.commandsByCallId?.set(payload.call_id, command);
-      context.functionCallsByCallId?.set(payload.call_id, {
-        name: payload.name,
-        args,
-        command,
-        batchCommands,
-      });
-    }
-    return buildVizRecord(context, "item.started", {
-      type: "item.started",
-      item: {
-        id: payload.call_id,
-        type: "command_execution",
-        status: "running",
-        command,
-        raw: payload,
-      },
-    });
-  }
-  if (payload.type === "function_call_output" || payload.type === "custom_tool_call_output") {
-    const call = context.functionCallsByCallId?.get(payload.call_id) ?? null;
-    const parentSessionId = functionCallParentSessionId(call, context);
-    const parentCommand = parentSessionId
-      ? context.commandsBySessionId?.get(parentSessionId)
-      : null;
-    const sessionId = parseRunningSessionId(payload.output);
-    const batchCommands = buildCommandBatch(call?.batchCommands, payload.output);
-    if (batchCommands) {
-      for (const part of batchCommands) {
-        const partSessionId = part.session_id == null ? "" : String(part.session_id);
-        if (partSessionId && part.command && !context.commandsBySessionId?.has(partSessionId)) {
-          context.commandsBySessionId?.set(partSessionId, part.command);
-        }
-      }
-    } else if (sessionId && !(call?.batchCommands?.length > 1) && (parentCommand || call?.command)) {
-      context.commandsBySessionId?.set(sessionId, parentCommand ?? call.command);
-    }
-    const sessionStoreKey = functionCallSessionStoreKey(call);
-    if (sessionId && sessionStoreKey) {
-      context.sessionIdsByStoreKey?.set(sessionStoreKey, sessionId);
-    }
-    const command =
-      call?.batchCommands?.length > 1
-        ? call.command
-        : call?.name === "write_stdin"
-        ? formatWriteStdinCommand(call.args, context)
-        : parentCommand
-          ? `${parentCommand} (continued session ${parentSessionId})`
-          : context.commandsByCallId?.get(payload.call_id) ?? "";
-    return buildVizRecord(context, "item.completed", {
-      type: "item.completed",
-      item: {
-        id: payload.call_id,
-        type: "command_execution",
-        status: "completed",
-        exit_code: parseFunctionOutputExitCode(payload.output, command),
-        command,
-        session_id: call?.batchCommands?.length > 1
-          ? null
-          : call?.args?.session_id ?? parentSessionId ?? sessionId ?? null,
-        stdin: call?.name === "write_stdin" ? call.args?.chars ?? "" : null,
-        ...(isCompletedWaitOutput(call, payload.output) ? { async_completed: true } : {}),
-        aggregated_output: commandOutputText(payload.output),
-        ...(batchCommands ? { batch_commands: batchCommands } : {}),
-        raw: payload,
-      },
-    });
-  }
-  if (payload.type === "message" && payload.role === "assistant") {
-    const text = extractAssistantMessageText(payload);
-    if (!text) {
-      return null;
-    }
-    return buildVizRecord(context, "item.completed", {
-      type: "item.completed",
-      item: {
-        id: `message-${context.recordedAt}`,
-        type: "agent_message",
-        text,
-      },
-    });
-  }
-  if (payload.type === "reasoning") {
-    const summary = Array.isArray(payload.summary)
-      ? payload.summary.map((item) => item.text ?? "").filter(Boolean).join("\n")
-      : "";
-    if (!summary) {
-      return null;
-    }
-    return buildVizRecord(context, "item.completed", {
-      type: "item.completed",
-      item: {
-        id: `reasoning-${context.recordedAt}`,
-        type: "reasoning",
-        text: summary,
-      },
-    });
-  }
-  return null;
-}
-
-function isCompletedWaitOutput(call, output) {
-  return call?.name === "wait" && /^Script completed\b/m.test(textValue(output));
-}
-
-function buildCommandBatch(commands, output) {
-  const chunks = codexCommandOutputChunks(output);
-  if (!Array.isArray(commands) || commands.length <= 1) {
-    return null;
-  }
-  if (chunks.length === commands.length) {
-    return commands.map((command, index) => ({
-      command,
-      output: chunks[index].output,
-      exit_code: Number.isFinite(chunks[index].exit_code) ? chunks[index].exit_code : null,
-      wall_time_seconds: Number.isFinite(chunks[index].wall_time_seconds)
-        ? chunks[index].wall_time_seconds
-        : null,
-      session_id: chunks[index].session_id ?? null,
-      chunk_id: chunks[index].chunk_id ?? null,
-    }));
-  }
-  const labeledOutputs = codexLabeledCommandOutputs(output);
-  if (labeledOutputs.length !== commands.length) {
-    return null;
-  }
-  return commands.map((command, index) => ({
-    command,
-    output: labeledOutputs[index].output,
-    exit_code: labeledOutputs[index].exit_code,
-    wall_time_seconds: null,
-    session_id: null,
-    chunk_id: null,
-  }));
+  }, event.type, event);
 }
 
 function buildVizRecord(context, eventType, event) {
@@ -6747,180 +6529,6 @@ function buildVizRecord(context, eventType, event) {
     eventType,
     event,
   };
-}
-
-function parseFunctionCallArgs(payload) {
-  if (payload.type === "custom_tool_call") {
-    return typeof payload.input === "string" ? { input: payload.input } : {};
-  }
-  try {
-    return payload.arguments ? JSON.parse(payload.arguments) : {};
-  } catch (_) {
-    return null;
-  }
-}
-
-function formatFunctionCall(payload, args, context) {
-  if (!args || typeof args !== "object") {
-    return `${payload.name} ${payload.arguments ?? ""}`.trim();
-  }
-
-  if (payload.name === "exec_command" && args.cmd) {
-    return args.cmd;
-  }
-  if (payload.name === "write_stdin") {
-    return formatWriteStdinCommand(args, context);
-  }
-  if (payload.name === "apply_patch") {
-    return "apply_patch";
-  }
-  if (payload.name === "exec" && typeof args.input === "string") {
-    return formatCustomExecCommand(args.input, context);
-  }
-  return `${payload.name} ${JSON.stringify(args)}`;
-}
-
-function isExecCallName(name) {
-  return name === "exec_command" || name === "exec";
-}
-
-function functionCallParentSessionId(call, context = null) {
-  if (call?.name === "wait") {
-    return normalizeSessionId(call.args?.cell_id);
-  }
-  if (call?.name === "write_stdin") {
-    return resolveStoredSessionId(call.args, context);
-  }
-  if (call?.name === "exec" && typeof call.args?.input === "string") {
-    return resolveStoredSessionId(extractToolWriteStdinArgs(call.args.input), context);
-  }
-  return null;
-}
-
-function functionCallSessionStoreKey(call) {
-  return call?.name === "exec" && typeof call.args?.input === "string"
-    ? extractSessionStoreKey(call.args.input)
-    : null;
-}
-
-function resolveStoredSessionId(args, context) {
-  const sessionId = normalizeSessionId(args?.session_id);
-  if (sessionId) {
-    return sessionId;
-  }
-  return args?.session_store_key
-    ? normalizeSessionId(context?.sessionIdsByStoreKey?.get(args.session_store_key))
-    : null;
-}
-
-function formatCustomExecCommand(input, context = null) {
-  const commands = extractToolCommandBatch(input, context ?? {});
-  if (commands.length === 1) {
-    return commands[0];
-  }
-  if (commands.length > 1) {
-    return commands.map((command, index) => `command ${index + 1}: ${command}`).join("\n");
-  }
-  if (/\btools\.apply_patch\s*\(/.test(input)) {
-    return "apply_patch";
-  }
-  if (/\btools\.update_goal\s*\(/.test(input)) {
-    return "update_goal";
-  }
-  return `exec ${input}`;
-}
-
-function extractToolWriteStdinArgs(input) {
-  return extractToolWriteStdinArgEntries(input)[0]?.args ?? null;
-}
-
-function extractToolWriteStdinArgEntries(input) {
-  const text = String(input ?? "");
-  const entries = extractMappedToolWriteStdinArgEntries(text);
-  const repeatedCallIndices = new Set(entries.map((entry) => entry.callIndex));
-  const regex = /\btools\.write_stdin\s*\(\s*(\{[\s\S]*?\})\s*\)/g;
-  let match;
-  while ((match = regex.exec(text)) !== null) {
-    if (repeatedCallIndices.has(match.index)) continue;
-    entries.push({
-      index: match.index,
-      args: {
-        session_id: jsObjectPropertyValue(match[1], "session_id"),
-        session_store_key: extractSessionLoadKey(match[1]),
-        chars: jsObjectPropertyValue(match[1], "chars") ?? "",
-      },
-    });
-  }
-  return entries.sort((left, right) => left.index - right.index);
-}
-
-function extractMappedToolWriteStdinArgEntries(input) {
-  const text = String(input ?? "");
-  const entries = [];
-  const addEntries = (initializer, parameterName, properties, callIndex) => {
-    const escapedParameter = escapeRegExp(parameterName);
-    const usesParameter = new RegExp(
-      `(?:\\bsession_id\\b|["']session_id["'])\\s*:\\s*${escapedParameter}\\b`,
-    ).test(properties) || (
-      parameterName === "session_id" &&
-      /(?:^|,)\s*session_id\s*(?=,|$)/.test(properties)
-    );
-    if (!usesParameter) {
-      return;
-    }
-    const chars = jsObjectPropertyValue(properties, "chars") ?? "";
-    const values = jsScalarArrayEntries(initializer.body, initializer.start);
-    for (const [index, value] of values.entries()) {
-      entries.push({
-        // Order repeated results at the call site, not at the array declaration.
-        index: callIndex + index / (values.length + 1),
-        callIndex,
-        args: { session_id: value.value, session_store_key: null, chars },
-      });
-    }
-  };
-
-  const inlineRegex = /\[([^\[\]]*)\]\.map\(\s*([A-Za-z_$][\w$]*)\s*=>\s*tools\.write_stdin\s*\(\s*\{([\s\S]*?)\}\s*\)\s*\)/g;
-  let match;
-  while ((match = inlineRegex.exec(text)) !== null) {
-    addEntries({
-      body: match[1],
-      start: match.index + match[0].indexOf("[") + 1,
-    }, match[2], match[3], text.indexOf("tools.write_stdin", match.index));
-  }
-
-  const namedRegex = /\b([A-Za-z_$][\w$]*)\.map\(\s*([A-Za-z_$][\w$]*)\s*=>\s*tools\.write_stdin\s*\(\s*\{([\s\S]*?)\}\s*\)\s*\)/g;
-  while ((match = namedRegex.exec(text)) !== null) {
-    const initializer = findJsArrayInitializer(text, match[1], match.index);
-    if (initializer) {
-      addEntries(initializer, match[2], match[3], text.indexOf("tools.write_stdin", match.index));
-    }
-  }
-  // Code mode also emits serial polls in for...of loops, often mixed with
-  // new exec_command calls. Expand each poll so result chunks stay aligned.
-  const loopRegex = /\bfor\s*\(\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s+of\s+(\[[^\[\]]*\]|[A-Za-z_$][\w$]*)\s*\)\s*(?:\{\s*)?(?:text\s*\(\s*)?await\s+tools\.write_stdin\s*\(\s*\{([\s\S]*?)\}\s*\)/g;
-  while ((match = loopRegex.exec(text)) !== null) {
-    const initializer = match[2].startsWith("[")
-      ? { body: match[2].slice(1, -1), start: match.index }
-      : findJsArrayInitializer(text, match[2], match.index);
-    if (initializer) {
-      addEntries(initializer, match[1], match[3], text.indexOf("tools.write_stdin", match.index));
-    }
-  }
-  return entries.sort((left, right) => left.index - right.index);
-}
-
-function jsScalarArrayEntries(body, start) {
-  const entries = [];
-  const regex = /(["'])((?:\\[\s\S]|(?!\1)[\s\S])*?)\1|(-?\d+)/g;
-  let match;
-  while ((match = regex.exec(body)) !== null) {
-    entries.push({
-      index: start + match.index,
-      value: match[3] ?? decodeJsStringLiteral(match[2]),
-    });
-  }
-  return entries;
 }
 
 function extractSessionLoadKey(input) {
@@ -6935,155 +6543,8 @@ function extractSessionStoreKey(input) {
   return match ? match[2] : null;
 }
 
-function jsObjectPropertyValue(text, propertyName) {
-  const pattern = new RegExp(
-    `(?:\\b${propertyName}\\b|["']${propertyName}["'])\\s*:\\s*(?:"([^"]*)"|'([^']*)'|([0-9]+))`,
-  );
-  const match = String(text ?? "").match(pattern);
-  return match ? match[1] ?? match[2] ?? match[3] ?? null : null;
-}
-
-function extractToolExecCommands(input) {
-  return extractToolExecCommandEntries(input).map((entry) => entry.command);
-}
-
-function extractToolExecCommandEntries(input) {
-  const commands = extractMappedToolExecCommandEntries(input);
-  const text = String(input ?? "");
-  const regex = /(?:\bcmd\b|["']cmd["'])\s*:\s*(["'`])((?:\\[\s\S]|(?!\1)[\s\S])*?)\1/g;
-  let match;
-  while ((match = regex.exec(text)) !== null) {
-    commands.push({ index: match.index, command: decodeJsStringLiteral(match[2]) });
-  }
-  return commands.sort((left, right) => left.index - right.index);
-}
-
-function extractMappedToolExecCommandEntries(input) {
-  const text = String(input ?? "");
-  const entries = [];
-  const mapRegex = /\b([A-Za-z_$][\w$]*)\.map\(\s*([A-Za-z_$][\w$]*)\s*=>\s*tools\.exec_command\s*\(\s*\{([\s\S]*?)\}\s*\)\s*\)/g;
-  let mapMatch;
-  while ((mapMatch = mapRegex.exec(text)) !== null) {
-    const [, arrayName, parameterName, properties] = mapMatch;
-    const escapedParameter = escapeRegExp(parameterName);
-    const usesParameter = new RegExp(
-      `(?:\\bcmd\\b|["']cmd["'])\\s*:\\s*${escapedParameter}\\b`,
-    ).test(properties) || (
-      parameterName === "cmd" && /(?:^|,)\s*cmd\s*(?=,|$)/.test(properties)
-    );
-    if (!usesParameter) {
-      continue;
-    }
-    const initializer = findJsArrayInitializer(text, arrayName, mapMatch.index);
-    if (!initializer) {
-      continue;
-    }
-    const literalRegex = /(["'`])((?:\\[\s\S]|(?!\1)[\s\S])*?)\1/g;
-    let literalMatch;
-    while ((literalMatch = literalRegex.exec(initializer.body)) !== null) {
-      entries.push({
-        index: initializer.start + literalMatch.index,
-        command: decodeJsStringLiteral(literalMatch[2]),
-      });
-    }
-  }
-  return entries;
-}
-
-function findJsArrayInitializer(text, variableName, beforeIndex) {
-  const declaration = new RegExp(
-    `\\b(?:const|let|var)\\s+${escapeRegExp(variableName)}\\s*=\\s*\\[`,
-    "g",
-  );
-  let match;
-  let latest = null;
-  while ((match = declaration.exec(text)) !== null && match.index < beforeIndex) {
-    latest = match;
-  }
-  if (!latest) {
-    return null;
-  }
-  const open = latest.index + latest[0].lastIndexOf("[");
-  let quote = null;
-  let escaped = false;
-  let depth = 1;
-  for (let index = open + 1; index < text.length; index += 1) {
-    const character = text[index];
-    if (quote) {
-      if (escaped) {
-        escaped = false;
-      } else if (character === "\\") {
-        escaped = true;
-      } else if (character === quote) {
-        quote = null;
-      }
-      continue;
-    }
-    if (character === "\"" || character === "'" || character === "`") {
-      quote = character;
-    } else if (character === "[") {
-      depth += 1;
-    } else if (character === "]") {
-      depth -= 1;
-      if (depth === 0) {
-        return { body: text.slice(open + 1, index), start: open + 1 };
-      }
-    }
-  }
-  return null;
-}
-
 function escapeRegExp(value) {
   return String(value ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function extractToolCommandBatch(input, context = null) {
-  return [
-    ...extractToolExecCommandEntries(input),
-    ...extractToolWriteStdinArgEntries(input).map((entry) => ({
-      index: entry.index,
-      command: formatWriteStdinCommand(entry.args, context ?? {}),
-    })),
-  ]
-    .sort((left, right) => left.index - right.index)
-    .map((entry) => entry.command);
-}
-
-function decodeJsStringLiteral(value) {
-  return String(value ?? "")
-    .replace(/\\u\{([0-9a-fA-F]+)\}/g, (_, code) => String.fromCodePoint(Number.parseInt(code, 16)))
-    .replace(/\\u([0-9a-fA-F]{4})/g, (_, code) => String.fromCharCode(Number.parseInt(code, 16)))
-    .replace(/\\x([0-9a-fA-F]{2})/g, (_, code) => String.fromCharCode(Number.parseInt(code, 16)))
-    .replace(/\\([\s\S])/g, (_, escaped) => {
-      switch (escaped) {
-      case "n": return "\n";
-      case "r": return "\r";
-      case "t": return "\t";
-      case "b": return "\b";
-      case "f": return "\f";
-      case "v": return "\v";
-      case "0": return "\0";
-      default: return escaped;
-      }
-    });
-}
-
-function formatWriteStdinCommand(args, context) {
-  const sessionId = resolveStoredSessionId(args, context);
-  const originalCommand = sessionId ? context.commandsBySessionId?.get(sessionId) : null;
-  const stdin = typeof args?.chars === "string" ? args.chars : "";
-  const suffix = sessionId
-    ? `session ${sessionId}`
-    : args?.session_store_key
-      ? `stored session ${args.session_store_key}`
-      : "unknown session";
-  const base = originalCommand
-    ? `${originalCommand} (continued ${suffix})`
-    : `write_stdin ${suffix}`;
-  if (!stdin) {
-    return base;
-  }
-  return `${base} stdin=${JSON.stringify(truncateMiddle(stdin, 160))}`;
 }
 
 function parseRunningSessionId(output) {
@@ -7101,13 +6562,6 @@ function parseRunningSessionId(output) {
     /(?:Process running with session ID|Script running with cell ID)\s+([A-Za-z0-9._-]+)/,
   );
   return match ? match[1] : null;
-}
-
-function normalizeSessionId(value) {
-  if (value == null || value === "") {
-    return null;
-  }
-  return String(value);
 }
 
 function truncateMiddle(value, maxLength) {
@@ -7416,10 +6870,6 @@ function parseLabeledCodexCommandOutputChunks(value) {
   return chunks;
 }
 
-function codexLabeledCommandOutputs(value) {
-  return parseLabeledCommandOutputs(rawTextValue(value));
-}
-
 function parseLabeledCommandOutputs(value) {
   const text = String(value ?? "");
   const marker = /^---\s+(?:result\s+)?(\d+)(?:\s+(.*?))?\s+---\s*$/gim;
@@ -7535,14 +6985,6 @@ function joinTextParts(parts) {
   return result;
 }
 
-function extractAssistantMessageText(payload) {
-  const parts = Array.isArray(payload.content) ? payload.content : [];
-  return parts
-    .map((part) => part?.text ?? "")
-    .filter(Boolean)
-    .join("\n");
-}
-
 function buildSummary(events) {
   const byTurn = new Map();
   const eventTypes = new Map();
@@ -7589,7 +7031,7 @@ async function currentRunId() {
   try {
     const dirs = await fs.readdir(RALPH_DIR, { withFileTypes: true });
     for (const dir of dirs) {
-      if (!dir.isDirectory()) continue;
+      if (!dir.isDirectory() && !dir.isSymbolicLink()) continue;
       const statePath = path.join(RALPH_DIR, dir.name, "state.json");
       try {
         const raw = await fs.readFile(statePath, "utf8");
@@ -7889,10 +7331,10 @@ async function buildLocalRunComparison(rawId, through) {
   return JSON.parse(stdout);
 }
 
-async function readLiveComparison(rawIds, force = false) {
+async function readLiveComparison(rawIds, { force = false, localOnly = false } = {}) {
   const ids = [...new Set(rawIds)].sort((left, right) =>
     left.localeCompare(right, "en", { numeric: true }));
-  const key = ids.join("\0");
+  const key = [localOnly ? "local" : "comparison", ...ids].join("\0");
   const cached = LIVE_COMPARISON_CACHE.get(key);
   if (!force && cached && Date.now() - cached.loadedAt < LOCAL_COMPARISON_CACHE_MS) {
     return cached.value;
@@ -7900,7 +7342,7 @@ async function readLiveComparison(rawIds, force = false) {
   if (LIVE_COMPARISON_READS.has(key)) return LIVE_COMPARISON_READS.get(key);
   const read = (async () => {
     try {
-      const published = await readPublishedComparison(force);
+      const published = localOnly ? null : await readPublishedComparison(force);
       if (!ids.length) return mergePublishedAndLocalComparisons(published, []);
       const metadata = await Promise.all(ids.map(async (id) => {
         const runRef = safeRunRef(id);
@@ -7909,9 +7351,8 @@ async function readLiveComparison(rawIds, force = false) {
         ]);
         return { runRef, stat, configured };
       }));
-      const hasV9 = metadata.some(item => item.configured.assignmentLayout === "v9") ||
-        published?.runs?.some(run => ASSIGNMENT_LAYOUT.normalizeLayoutId(run.layout) === "v9");
-      const through = `pa${Math.max(hasV9 ? 43 : 40,
+      const through = `pa${Math.max(40,
+        ...metadata.map(item => ASSIGNMENT_LAYOUT.comparisonThrough(item.configured.assignmentLayout)),
         Number.parseInt(String(published?.through ?? "").replace(/^pa/, ""), 10) || 0)}`;
       // Whole-source translation has no PA cost milestones. Do not attribute its
       // entire history to the transport stage or scan it as a PA comparison.
@@ -7966,9 +7407,7 @@ async function readRunComparison(rawId, runRef, force = false) {
       // A published baseline may predate PA35 (canonical PA40). Local work
       // must use the same full comparison range as the combined endpoint.
       const configured = await configuredRunMetadataForShape(runRef.shape);
-      const hasV9 = configured.assignmentLayout === "v9" ||
-        published?.runs?.some(run => ASSIGNMENT_LAYOUT.normalizeLayoutId(run.layout) === "v9");
-      const through = `pa${Math.max(hasV9 ? 43 : 40,
+      const through = `pa${Math.max(40, ASSIGNMENT_LAYOUT.comparisonThrough(configured.assignmentLayout),
         Number.parseInt(String(published?.through ?? "").replace(/^pa/, ""), 10) || 0)}`;
       const [local, stat] = await Promise.all([
         buildLocalRunComparison(rawId, through), fs.stat(runRef.filePath),
@@ -8145,7 +7584,10 @@ async function requestHandler(req, res) {
       return sendJson(res, { error: "Invalid run id" }, 400);
     }
     try {
-      return sendJson(res, await readLiveComparison(rawIds, url.searchParams.get("refresh") === "1"));
+      return sendJson(res, await readLiveComparison(rawIds, {
+        force: url.searchParams.get("refresh") === "1",
+        localOnly: url.searchParams.get("localOnly") === "1",
+      }));
     } catch (error) {
       console.warn("live comparison failed:", error?.message ?? error);
       return sendJson(res, { error: error?.message ?? "Comparison unavailable" }, error?.code === "ENOENT" ? 404 : 502);
@@ -8164,7 +7606,9 @@ async function requestHandler(req, res) {
     const detailOptions = parseCodexDetailOptions(url.searchParams);
     const usageMode = normalizeUsageMode(url.searchParams.get("usage"));
     try {
-      events = await readRunWithCodexSession(runRef.filePath, detailOptions);
+      events = await addAgyFileDetails(await readRunWithCodexSession(runRef.filePath, detailOptions), {
+        outputLimit: detailOptions.outputLimit ?? CODEX_SESSION_OUTPUT_LIMIT,
+      });
       await augmentSliceMetadataForRun(events, runRef.shape);
       shapeUsage = usageMode === "full"
         ? await readShapeUsage(runRef.shape, {

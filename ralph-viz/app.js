@@ -1958,6 +1958,8 @@ function buildDisplayEntries(records, options = {}) {
       continue;
     }
     const isCmd = item?.type === "command_execution";
+    // Older logs can contain turn context converted into an ID-less completion.
+    if (isCmd && !item.id && !item.command) continue;
     const waitCellId = isCmd ? waitCommandCellId(item.command) : null;
     const sessionLoadKey = isCmd ? commandSessionLoadKey(item) : null;
     const commandNoise = Boolean(waitCellId) || isWriteStdinCommandItem(item) ||
@@ -2246,7 +2248,7 @@ function commandBatchRecord(record, eventType, item) {
 }
 
 function commandBatchParts(item) {
-  if (!item || item.type !== "command_execution") {
+  if (!item || item.type !== "command_execution" || item.batch_outputs_unordered) {
     return null;
   }
   if (Array.isArray(item.batch_commands) && item.batch_commands.length > 1) {
@@ -2462,6 +2464,7 @@ function commandEntryOutput(entry) {
 
 function commandEntryExitCode(entry) {
   const item = entry.asyncCompletedRecord?.event?.item ?? entry.endRecord?.event?.item ?? {};
+  if (item.batch_outputs_unordered) return null;
   const chunkExitCode = codexCommandOutputChunks(item.aggregated_output)
     .map((chunk) => chunk.exit_code)
     .find((exitCode) => Number.isFinite(exitCode));
@@ -2758,7 +2761,13 @@ function renderFileChangeCard(record) {
     const row = document.createElement("div");
     row.className = "file-row";
     const path = c.movePath ? `${c.path} -> ${c.movePath}` : c.path;
-    row.innerHTML = `<span class="file-kind">${c.kind}</span> <span class="file-path">${path}</span>`;
+    const kind = document.createElement("span");
+    kind.className = "file-kind";
+    kind.textContent = c.kind;
+    const filePath = document.createElement("span");
+    filePath.className = "file-path";
+    filePath.textContent = path;
+    row.append(kind, document.createTextNode(" "), filePath);
     list.append(row);
     const addedText = addedFileTextFromDiff(c);
     if (addedText != null) {
@@ -3414,7 +3423,7 @@ function renderMcpToolCard(record) {
     summary.append(document.createTextNode(" "), detailSpan);
   }
 
-  if (output) {
+  if (output && !item.line_range) {
     const lineCount = output.split(/\r?\n/).length;
     const lc = document.createElement("span");
     lc.className = "cmd-lines";
@@ -3479,6 +3488,15 @@ function mcpToolDetailText(item) {
     input.prompt ??
     "";
   let detail = typeof value === "string" ? value : "";
+  if (detail && item.server === "agy" && item.tool === "read_file") {
+    const start = item.line_range?.start ?? input.StartLine ?? (input.EndLine != null ? 1 : null);
+    const end = item.line_range?.end ?? input.EndLine;
+    if (Number.isSafeInteger(start) && start > 0) {
+      detail += `:${start}`;
+      if (Number.isSafeInteger(end) && end > start) detail += `-${end}`;
+    }
+    return detail;
+  }
   if (detail && input.offset != null) {
     detail += `:${input.offset}`;
     if (input.limit != null) detail += `-${Number(input.offset) + Number(input.limit)}`;
@@ -4624,9 +4642,10 @@ function costEstimateText(usage, model, options = {}) {
 }
 
 function shortModelName(model) {
-  const match = String(model ?? "").match(/^gpt-[\d.]+-(astra|sol|terra|luna)$/i);
+  const match = String(model ?? "").match(/^gpt-([\d.]+)-(astra|sol|terra|luna)$/i);
   if (match) {
-    return match[1][0].toUpperCase() + match[1].slice(1).toLowerCase();
+    const family = match[2][0].toUpperCase() + match[2].slice(1).toLowerCase();
+    return `${family} ${match[1]}`;
   }
   return String(model ?? "model");
 }
@@ -4762,8 +4781,8 @@ function buildUsageMap(records, rootModel = null) {
   }
 
   for (const r of records) {
-    // turn.completed has usage (and, for Claude, the exact turn cost)
-    if (r.eventType === "turn.completed" && r.event?.usage) {
+    // Terminal records can report usage even if the provider attempt failed.
+    if ((r.eventType === "turn.completed" || r.eventType === "turn.failed") && r.event?.usage) {
       const turn = displayTurnForRecord(r);
       const threadId = eventThreadId(r) ?? "";
       const usage = attributeUsageToModel(
@@ -4774,7 +4793,7 @@ function buildUsageMap(records, rootModel = null) {
         map.set(turn, usageWithCompletedCost(map.get(turn), usage));
         continue;
       }
-      map.set(turn, usage);
+      map.set(turn, addUsage(map.get(turn), usage));
     }
     // Gemini: finished events have usageMetadata — accumulate per turn
     if (r.eventType === "finished" && r.event?.value?.usageMetadata) {
@@ -7829,6 +7848,12 @@ async function loadRuns(options = {}) {
   });
 }
 
+function rustgmV1ComparisonRuns(runs) {
+  return ["v1sol", "v1neon", "v1opus"]
+    .map(name => runs.find(run => run.id.split("/")[0].startsWith(`${name}-`)))
+    .filter(Boolean);
+}
+
 async function loadCombinedRuns(options = {}) {
   const requestId = options.requestId ?? ++state.loadRequestId;
   setCombinedModeActive(true);
@@ -7836,7 +7861,8 @@ async function loadCombinedRuns(options = {}) {
   setViewTitles("Active Runs", "Recent Cards");
   setSelectedRun(runSelect.value || state.selectedRun);
   const activeRuns = state.staticMode ? staticCombinedRuns() : state.runs.filter(isActiveRunMeta);
-  scheduleCombinedComparisonPanel(activeRuns);
+  const cohort = rustgmV1ComparisonRuns(state.runs);
+  scheduleCombinedComparisonPanel(cohort.length ? cohort : activeRuns, { localOnly: cohort.length > 0 });
   const query = combinedRunQueryParams().toString();
   const loaded = await Promise.all(activeRuns.map(async (run) => {
     try {
@@ -8065,10 +8091,11 @@ async function renderComparisonView() {
   }
 }
 
-async function loadComparison() {
+async function loadComparison({ runs = state.runs.filter(isActiveRunMeta), localOnly = false } = {}) {
   if (state.staticMode) return loadStaticComparison();
   const params = new URLSearchParams();
-  for (const run of state.runs.filter(isActiveRunMeta)) {
+  if (localOnly) params.set("localOnly", "1");
+  for (const run of runs) {
     params.append("run", run.id);
   }
   return fetchJson(`/api/comparison?${params}`);
@@ -8096,7 +8123,8 @@ function comparisonRunOrder(runs) {
 
 function comparisonLayoutOptions(selected) {
   return [["capabilities", "Grouped capabilities"], ["v2", "V2 PA order"],
-    ["v3", "V3 PA order"], ["v4", "V4 PA order"], ["v5", "V5 PA order"], ["v9", "V9 PA order"]]
+    ["v3", "V3 PA order"], ["v4", "V4 PA order"], ["v5", "V5 PA order"], ["v9", "V9 PA order"],
+    ["rustgm", "RustGM PA order"]]
     .map(([value, label]) => `<option value="${value}"${value === selected ? " selected" : ""}>${label}</option>`).join("");
 }
 
@@ -8806,9 +8834,9 @@ function hideRunComparisonPanel() {
   }
 }
 
-function scheduleCombinedComparisonPanel(runs) {
+function scheduleCombinedComparisonPanel(runs, { localOnly = false } = {}) {
   if (!runComparisonCard || !runComparisonEl) return;
-  const key = runs.map(run => run.id).sort().join("\0");
+  const key = [localOnly ? "local" : "comparison", ...runs.map(run => run.id).sort()].join("\0");
   const cached = state.combinedComparison?.key === key ? state.combinedComparison : null;
   if (cached?.data) {
     renderCombinedComparisonPanel(cached)
@@ -8825,9 +8853,10 @@ function scheduleCombinedComparisonPanel(runs) {
     runComparisonThrough.disabled = true;
   }
   if (cached?.promise) return;
-  const entry = { key, data: cached?.data ?? null, loadedAt: cached?.loadedAt ?? 0, promise: null };
+  if (state.combinedComparison?.localOnly !== localOnly) state.combinedComparisonThrough = null;
+  const entry = { key, localOnly, data: cached?.data ?? null, loadedAt: cached?.loadedAt ?? 0, promise: null };
   state.combinedComparison = entry;
-  entry.promise = loadComparison()
+  entry.promise = loadComparison({ runs, localOnly })
     .then(async (data) => {
       if (state.combinedComparison !== entry) return;
       entry.data = data;
@@ -8848,7 +8877,7 @@ function scheduleCombinedComparisonPanel(runs) {
 async function renderCombinedComparisonPanel(entry) {
   if (!isCombinedView() || state.combinedComparison !== entry || !entry?.data) return;
   const comparison = entry.data;
-  const displayLayout = state.comparisonLayout;
+  const displayLayout = entry.localOnly ? "rustgm" : state.comparisonLayout;
   const rows = ASSIGNMENT_LAYOUT.comparisonRows(comparison, displayLayout);
   const requested = Number.parseInt(state.combinedComparisonThrough, 10);
   const through = Math.max(1, Math.min(rows.length,
@@ -8857,7 +8886,7 @@ async function renderCombinedComparisonPanel(entry) {
   if (runComparisonCard.dataset.renderKey === renderKey) return;
   await ensureEChartsLoaded();
   if (!isCombinedView() || state.combinedComparison !== entry ||
-      entry.data !== comparison || state.comparisonLayout !== displayLayout) return;
+      entry.data !== comparison || (!entry.localOnly && state.comparisonLayout !== displayLayout)) return;
   const shownRows = rows.slice(0, through);
   const runOrder = comparisonRunOrder(comparison.runs);
   const orderedRuns = runOrder.map(index => comparison.runs[index]);
@@ -8866,15 +8895,18 @@ async function renderCombinedComparisonPanel(entry) {
   runComparisonEl.replaceChildren(charts);
   runComparisonCard.hidden = false;
   hydrateComparisonCharts(charts, shownRows, runOrder, orderedRuns);
-  runComparisonLayout.innerHTML = comparisonLayoutOptions(displayLayout);
+  runComparisonLayout.innerHTML = entry.localOnly
+    ? '<option value="rustgm">RustGM PA order</option>'
+    : comparisonLayoutOptions(displayLayout);
   runComparisonThrough.innerHTML = comparisonThroughOptions(rows, through);
   runComparisonThrough.disabled = false;
   runComparisonThrough.hidden = false;
   runComparisonLayout.hidden = false;
   const sourceRuns = comparison.runs.filter(run => isSourceTranslationRun(run)).length;
   const currentPaRuns = (comparison.localRunIndices ?? []).filter(index => !isSourceTranslationRun(comparison.runs[index])).length;
-  runComparisonMeta.textContent = `${fmtInt(currentPaRuns)} current / ${fmtInt(runOrder.length)} PA runs` +
-    (sourceRuns ? ` · ${sourceRuns} source translation${sourceRuns === 1 ? "" : "s"} shown below` : "");
+  runComparisonMeta.textContent = entry.localOnly ? `${fmtInt(runOrder.length)} RustGM runs`
+    : `${fmtInt(currentPaRuns)} current / ${fmtInt(runOrder.length)} PA runs` +
+      (sourceRuns ? ` · ${sourceRuns} source translation${sourceRuns === 1 ? "" : "s"} shown below` : "");
   runComparisonCard.dataset.mode = "combined";
   runComparisonCard.dataset.renderKey = renderKey;
   runComparisonCard.hidden = false;

@@ -12,7 +12,7 @@ const ARCHIVED_REPOSITORIES = new Map([
 
 export function repositoryRunPrefix(shape) {
   const name = String(shape ?? "").replace(/^\d+-/, "").split("/")[0];
-  return name.match(/^(.*?)-(?:gpt-|claude-|opus-|deepseek-)/)?.[1] || name;
+  return name.match(/^(.*?)-(?:gpt-|claude-|opus-|deepseek-|gemini-)/)?.[1] || name;
 }
 
 export function githubRepositoryUrl(remote) {

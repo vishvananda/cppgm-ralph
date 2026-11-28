@@ -67,24 +67,7 @@ for (const [format, serialize] of Object.entries(serializers)) {
     test(`${pipeline} and browser preserve command states for ${format}`, () => {
       const records = fixture(serialize);
       const browser = browserHelpers();
-      let events;
-      if (pipeline === "runner") {
-        const converter = new CodexSessionConverter();
-        events = records.map(record => {
-          const event = converter.convert(record);
-          return { recordedAt: record.timestamp, threadId: "thread", turnNumber: 1, eventType: event.type, event };
-        });
-      } else {
-        const server = vm.createContext({});
-        loadFunctions("../ralph-viz/server.js", server);
-        const context = {
-          threadId: "thread", turnNumber: 1,
-          commandsByCallId: new Map(), functionCallsByCallId: new Map(),
-          commandsBySessionId: new Map(), sessionIdsByStoreKey: new Map(),
-        };
-        events = records.map(record => server.convertCodexResponseItem(record.payload,
-          { ...context, recordedAt: record.timestamp }));
-      }
+      const events = convertRecords(records, pipeline);
       const entries = browser.buildDisplayEntries(events).filter(entry => entry.kind === "command");
       assert.equal(entries.length, 4, "new commands in a mixed poll must remain visible with noise hidden");
       const byCommand = new Map(entries.map(entry => [entry.startRecord.event.item.command, entry]));
@@ -117,13 +100,9 @@ function convertRecords(records, pipeline) {
         eventType: event.type, event } : null;
     }).filter(Boolean);
   }
-  const server = vm.createContext({ codexCommandCompletionEvent });
+  const server = vm.createContext({ CodexSessionConverter });
   loadFunctions("../ralph-viz/server.js", server);
-  const context = {
-    threadId: "thread", resolveTurnNumber: () => 1,
-    commandsByCallId: new Map(), functionCallsByCallId: new Map(),
-    commandsBySessionId: new Map(), sessionIdsByStoreKey: new Map(),
-  };
+  const context = server.buildCodexSessionReadContext("thread", () => 1);
   return records.map(record => server.convertCodexSessionRecord(record, context)).filter(Boolean);
 }
 
@@ -152,7 +131,57 @@ function unpolledCommand() {
   ];
 }
 
+function mappedCommands(input) {
+  return [
+    { type: "response_item", timestamp: "2026-11-18T14:00:00.000Z",
+      payload: { type: "function_call_output", name: "goal_objective", id: "goal", output: "Review the changes." } },
+    { type: "response_item", timestamp: "2026-11-18T14:00:01.000Z",
+      payload: { type: "custom_tool_call", name: "exec", call_id: "map", input } },
+    { type: "response_item", timestamp: "2026-11-18T14:00:04.000Z",
+      payload: { type: "custom_tool_call_output", call_id: "map", output: [
+        { type: "input_text", text: "Script completed\nWall time 2.5 seconds\nOutput:\n" },
+        { type: "input_text", text: JSON.stringify({ output: "fast result", exit_code: 2 }) },
+        { type: "input_text", text: JSON.stringify({ output: "slow result", exit_code: 0 }) },
+      ] } },
+  ];
+}
+
 for (const pipeline of ["runner", "server"]) {
+  for (const source of [
+    'await Promise.allSettled(["slow", "fast"].map(async cmd => text(await tools.exec_command({cmd}))));',
+    'await Promise.allSettled([["a","slow"],["b","fast"]].map(async ([label,shell]) => {text(label);text(await tools.exec_command({cmd:shell}));}));',
+  ]) {
+    test(`${pipeline} maps async callback output by native command identity: ${source}`, () => {
+      const records = mappedCommands(source);
+      const fast = nativeCompletion(10, 2, "2026-11-18T14:00:02.000Z");
+      fast.payload.item.command[2] = "fast";
+      fast.payload.item.aggregated_output = "fast result";
+      const slow = nativeCompletion(20, 0, "2026-11-18T14:00:03.000Z");
+      slow.payload.item.command[2] = "slow";
+      slow.payload.item.aggregated_output = "slow result";
+      records.splice(2, 0, fast, slow);
+      const browser = browserHelpers();
+      const events = convertRecords(records, pipeline);
+      assert.equal(events.length, 4, "the injected goal must not become a tool event");
+      const entries = browser.buildDisplayEntries(events);
+      assert.deepEqual(Array.from(entries, entry => [
+        entry.startRecord.event.item.command,
+        browser.commandEntryExitCode(entry),
+        browser.commandEntryOutput(entry),
+      ]), [["slow", 0, "slow result"], ["fast", 2, "fast result"]]);
+    });
+  }
+
+  test(`${pipeline} keeps unordered results grouped when process records are missing`, () => {
+    const browser = browserHelpers();
+    const source = 'await Promise.allSettled(["slow","fast"].map(async cmd => text(await tools.exec_command({cmd}))));';
+    const entries = browser.buildDisplayEntries(convertRecords(mappedCommands(source), pipeline));
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].endRecord.event.item.command, "command 1: slow\ncommand 2: fast");
+    assert.equal(browser.commandEntryExitCode(entries[0]), null);
+    assert.match(browser.commandEntryOutput(entries[0]), /fast result\nslow result/);
+  });
+
   test(`${pipeline} consumes native completion for an unpolled silent command`, () => {
     const browser = browserHelpers();
     const events = convertRecords([...unpolledCommand(), nativeCompletion(84017, 2)], pipeline);
@@ -201,6 +230,17 @@ for (const pipeline of ["runner", "server"]) {
       "the recorded process completion time must survive a later poll");
   });
 }
+
+test("browser omits a goal that an earlier runner recorded as an unknown command", () => {
+  const browser = browserHelpers();
+  const entries = browser.buildDisplayEntries([{
+    eventType: "item.completed",
+    event: { type: "item.completed", item: {
+      type: "command_execution", command: "", aggregated_output: "Review the changes.",
+    } },
+  }]);
+  assert.equal(entries.length, 0);
+});
 
 test("native completion evidence survives merging with existing command cards and event filtering", () => {
   const browser = browserHelpers();

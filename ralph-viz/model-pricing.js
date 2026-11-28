@@ -38,8 +38,17 @@
     "claude-opus-5": Object.freeze({ input: 5.00, cachedInput: 0.50, output: 25.00 }),
     // https://platform.claude.com/docs/en/models/opus-5-5/overview (2026-09-23)
     "claude-opus-5-5": Object.freeze({ input: 4.00, cachedInput: 0.20, output: 20.00 }),
+    // https://platform.claude.com/docs/en/models/sonnet-5-5/overview
+    "claude-sonnet-5-5": Object.freeze({ input: 2.00, cachedInput: 0.10, output: 10.00 }),
     "claude-opus-4-8": Object.freeze({ input: 5.00, cachedInput: 0.50, output: 25.00 }),
     "claude-haiku-4-5": Object.freeze({ input: 1.00, cachedInput: 0.10, output: 5.00 }),
+    // Google Cloud standard global list rates before temporary credits.
+    // https://cloud.google.com/model-garden/pricing
+    "gemini-4-neon": Object.freeze({ input: 3.00, cachedInput: 0.15, output: 15.00 }),
+    "gemini-4-carbon": Object.freeze({ input: 4.00, cachedInput: 0.20, output: 20.00 }),
+    "gemini-4-argon": Object.freeze({ input: 4.00, cachedInput: 0.20, output: 20.00 }),
+    "gemini-4-hydrogen": Object.freeze({ input: 1.50, cachedInput: 0.075, output: 7.50 }),
+    "gemini-3.8-flash": Object.freeze({ input: 1.50, cachedInput: 0.15, output: 7.50 }),
   });
 
   function normalizeUsageFields(usage) {
@@ -138,7 +147,9 @@
     if (!normalized) return null;
     const trusted = providerCost(normalized, model);
     if (trusted != null) return trusted;
-    const rate = model ? rates[MODEL_ALIASES[model] ?? model] : null;
+    const name = String(model ?? "").trim();
+    const base = (MODEL_ALIASES[name] ?? name).replace(/-(?:low|medium|high|xhigh|max)$/, "");
+    const rate = rates[base];
     // Without a rate card the provider number is the only signal available, so
     // keep it as a last resort rather than reporting no cost at all.
     if (!rate) return normalized.cost_usd > 0 ? normalized.cost_usd : null;

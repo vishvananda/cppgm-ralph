@@ -378,3 +378,32 @@ test("native Code Mode wait plus log reader attributes the summary to the log wr
   assert.equal(observations[0].passed, 218);
   assert.equal(observations[0].total, 314);
 });
+
+test("incremental scans attribute unordered exec results to their own test stage", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ralph-mapped-progress-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const transcript = path.join(dir, "session.jsonl");
+  const record = (type, payload) => JSON.stringify({ timestamp: "2026-11-18T14:00:00Z", type, payload }) + "\n";
+  const summary = (passed, total) => `===== TEST SUMMARY: ${passed} / ${total} TESTS PASSED =====\n`;
+  const completed = (stage, id, output, exit_code) => record("event_msg", {
+    type: "item_completed",
+    item: { type: "CommandExecution", process_id: id, command: ["/bin/bash", "-lc", `make test-${stage}`],
+      aggregated_output: output, exit_code },
+  });
+  await fs.writeFile(transcript, record("response_item", {
+    type: "custom_tool_call", name: "exec", call_id: "mapped",
+    input: 'await Promise.allSettled(["make test-pa14", "make test-pa13"].map(async cmd => text(await tools.exec_command({cmd}))));',
+  }) + completed("pa13", 13, summary(10, 10), 0));
+  const state = {};
+  assert.deepEqual(await scanCodexSessionProgressObservations(transcript, 0, state), []);
+  await fs.appendFile(transcript, completed("pa14", 14, summary(218, 314), 2) + record("response_item", {
+    type: "custom_tool_call_output", call_id: "mapped", output: [
+      { type: "input_text", text: JSON.stringify({ output: summary(10, 10), exit_code: 0 }) },
+      { type: "input_text", text: JSON.stringify({ output: summary(218, 314), exit_code: 2 }) },
+    ],
+  }));
+  const results = await scanCodexSessionProgressObservations(transcript, state.offset, JSON.parse(JSON.stringify(state)));
+  assert.deepEqual(results.map(({ stage, passed, total }) => [stage, passed, total]), [
+    ["pa14", 218, 314], ["pa13", 10, 10],
+  ]);
+});

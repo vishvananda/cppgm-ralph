@@ -100,7 +100,10 @@ test("real private sandbox restricts writes, preserves scratch, and overlays fd 
   // Outside /tmp so fixtures used for read-only probes remain visible when /tmp is private.
   const f = fixture(t, os.homedir());
   const layout = preparePrivateWriteDirectory(f.settings);
-  const readonly = [f.stateDir, path.join(f.home, ".claude"), f.directory];
+  const stateAlias = path.join(f.directory, "state-alias");
+  fs.symlinkSync(f.stateDir, stateAlias, "dir");
+  f.settings.stateDir = stateAlias;
+  const readonly = [stateAlias, path.join(f.home, ".claude"), f.directory];
   for (const dir of readonly) fs.writeFileSync(path.join(dir, "readonly"), "original");
   const promptPath = path.join(f.directory, "prompt");
   fs.writeFileSync(promptPath, "test prompt");

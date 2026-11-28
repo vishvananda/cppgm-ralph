@@ -243,6 +243,7 @@ export class CodexSessionConverter {
     this.functionCallsByCallId = new Map();
     this.commandsBySessionId = new Map();
     this.sessionIdsByStoreKey = new Map();
+    this.pendingUnorderedCallId = null;
   }
 
   convert(record) {
@@ -264,6 +265,22 @@ export class CodexSessionConverter {
     }
     const commandCompletion = codexCommandCompletionEvent(payload);
     if (commandCompletion) {
+      const call = this.functionCallsByCallId.get(this.pendingUnorderedCallId);
+      const argv = payload.item.command;
+      const command = Array.isArray(argv) && argv.length === 3 && /^-[a-z]*c$/.test(argv[1])
+        ? argv[2]
+        : null;
+      if (call?.batchCommands.includes(command) &&
+          !(Number.isFinite(payload.started_at_ms) && payload.started_at_ms < call.startedAtMs)) {
+        call.nativeCompletions.push({
+          command,
+          output: commandCompletion.item.aggregated_output,
+          exit_code: commandCompletion.item.exit_code,
+          wall_time_seconds: payload.item.duration
+            ? (payload.item.duration.secs ?? 0) + (payload.item.duration.nanos ?? 0) / 1e9
+            : null,
+        });
+      }
       return commandCompletion;
     }
     if (payload.type === "token_count" && payload.info?.total_token_usage) {
@@ -313,18 +330,23 @@ export class CodexSessionConverter {
     }
     if (payload.type === "function_call" || payload.type === "custom_tool_call") {
       const args = parseFunctionCallArgs(payload);
-      const command = formatFunctionCall(payload, args, this);
+      const entries = payload.name === "exec" && typeof args?.input === "string"
+        ? extractToolCommandEntries(args.input, this)
+        : [];
+      const batchCommands = entries.map(entry => entry.command);
+      const command = formatFunctionCall(payload, args, this, batchCommands);
       if (payload.call_id) {
-        const batchCommands = payload.name === "exec" && typeof args?.input === "string"
-          ? extractToolCommandBatch(args.input, this)
-          : [];
+        // Async map callbacks can print results in completion order.
+        const unordered = batchCommands.length > 1 && entries.some(entry => entry.unordered);
         this.commandsByCallId.set(payload.call_id, command);
         this.functionCallsByCallId.set(payload.call_id, {
           name: payload.name,
           args,
           command,
           batchCommands,
+          ...(unordered ? { nativeCompletions: [], startedAtMs: Date.parse(timestamp) } : {}),
         });
+        if (unordered) this.pendingUnorderedCallId = payload.call_id;
       }
       return {
         type: "item.started",
@@ -338,13 +360,17 @@ export class CodexSessionConverter {
       };
     }
     if (payload.type === "function_call_output" || payload.type === "custom_tool_call_output") {
+      // Codex injects goal_objective as a tool-role message without a call.
+      if (!payload.call_id) return null;
       const call = this.functionCallsByCallId.get(payload.call_id) ?? null;
+      if (this.pendingUnorderedCallId === payload.call_id) this.pendingUnorderedCallId = null;
       const parentSessionId = functionCallParentSessionId(call, this);
       const parentCommand = parentSessionId
         ? this.commandsBySessionId.get(parentSessionId)
         : null;
       const sessionId = parseRunningSessionId(payload.output);
-      const batchCommands = buildCommandBatch(call?.batchCommands, payload.output);
+      const batchCommands = buildCommandBatch(call?.batchCommands, payload.output, call?.nativeCompletions);
+      if (call?.nativeCompletions) call.nativeCompletions.length = 0;
       if (batchCommands) {
         for (const part of batchCommands) {
           const partSessionId = part.session_id == null ? "" : String(part.session_id);
@@ -373,7 +399,7 @@ export class CodexSessionConverter {
           id: payload.call_id,
           type: "command_execution",
           status: "completed",
-          exit_code: parseFunctionOutputExitCode(payload.output, command),
+          exit_code: call?.nativeCompletions ? null : parseFunctionOutputExitCode(payload.output, command),
           command,
           session_id: call?.batchCommands?.length > 1
             ? null
@@ -382,6 +408,7 @@ export class CodexSessionConverter {
           ...(isCompletedWaitOutput(call, payload.output) ? { async_completed: true } : {}),
           aggregated_output: commandOutputText(payload.output),
           ...(batchCommands ? { batch_commands: batchCommands } : {}),
+          ...(call?.nativeCompletions && !batchCommands ? { batch_outputs_unordered: true } : {}),
           raw: payload,
         },
       };
@@ -424,11 +451,21 @@ function isCompletedWaitOutput(call, output) {
   return call?.name === "wait" && /^Script completed\b/m.test(textValue(output));
 }
 
-function buildCommandBatch(commands, output) {
-  const chunks = codexCommandOutputChunks(output);
+function buildCommandBatch(commands, output, nativeCompletions) {
   if (!Array.isArray(commands) || commands.length <= 1) {
     return null;
   }
+  if (nativeCompletions) {
+    // Match the shell invocation itself. Duplicate commands can have different
+    // working directories, so their output stays grouped when ambiguous.
+    const byCommand = new Map(nativeCompletions.map(part => [part.command, part]));
+    if (byCommand.size !== nativeCompletions.length || new Set(commands).size !== commands.length ||
+        !commands.every(command => byCommand.has(command))) {
+      return null;
+    }
+    return commands.map(command => byCommand.get(command));
+  }
+  const chunks = codexCommandOutputChunks(output);
   if (chunks.length === commands.length) {
     return commands.map((command, index) => ({
       command,
@@ -466,7 +503,7 @@ function parseFunctionCallArgs(payload) {
   }
 }
 
-function formatFunctionCall(payload, args, context) {
+function formatFunctionCall(payload, args, context, batchCommands) {
   if (!args || typeof args !== "object") {
     return `${payload.name} ${payload.arguments ?? ""}`.trim();
   }
@@ -480,13 +517,9 @@ function formatFunctionCall(payload, args, context) {
     return "apply_patch";
   }
   if (payload.name === "exec" && typeof args.input === "string") {
-    return formatCustomExecCommand(args.input, context);
+    return formatCustomExecCommand(args.input, batchCommands);
   }
   return `${payload.name} ${JSON.stringify(args)}`;
-}
-
-function isExecCallName(name) {
-  return name === "exec_command" || name === "exec";
 }
 
 function functionCallParentSessionId(call, context = null) {
@@ -518,8 +551,7 @@ function resolveStoredSessionId(args, context) {
     : null;
 }
 
-function formatCustomExecCommand(input, context = null) {
-  const commands = extractToolCommandBatch(input, context ?? {});
+function formatCustomExecCommand(input, commands) {
   if (commands.length === 1) {
     return commands[0];
   }
@@ -648,11 +680,7 @@ function jsObjectPropertyValue(text, propertyName) {
   return match ? match[1] ?? match[2] ?? match[3] ?? null : null;
 }
 
-function extractToolExecCommands(input) {
-  return extractToolExecCommandEntries(input).map((entry) => entry.command);
-}
-
-function extractToolExecCommandEntries(input) {
+export function extractToolExecCommandEntries(input) {
   const commands = extractMappedToolExecCommandEntries(input);
   const text = String(input ?? "");
   const regex = /(?:\bcmd\b|["']cmd["'])\s*:\s*(["'`])((?:\\[\s\S]|(?!\1)[\s\S])*?)\1/g;
@@ -665,34 +693,71 @@ function extractToolExecCommandEntries(input) {
 
 function extractMappedToolExecCommandEntries(input) {
   const text = String(input ?? "");
-  const entries = [];
-  const mapRegex = /\b([A-Za-z_$][\w$]*)\.map\(\s*([A-Za-z_$][\w$]*)\s*=>\s*tools\.exec_command\s*\(\s*\{([\s\S]*?)\}\s*\)\s*\)/g;
-  let mapMatch;
-  while ((mapMatch = mapRegex.exec(text)) !== null) {
-    const [, arrayName, parameterName, properties] = mapMatch;
-    const escapedParameter = escapeRegExp(parameterName);
-    const usesParameter = new RegExp(
-      `(?:\\bcmd\\b|["']cmd["'])\\s*:\\s*${escapedParameter}\\b`,
-    ).test(properties) || (
-      parameterName === "cmd" && /(?:^|,)\s*cmd\s*(?=,|$)/.test(properties)
-    );
-    if (!usesParameter) {
-      continue;
-    }
-    const initializer = findJsArrayInitializer(text, arrayName, mapMatch.index);
-    if (!initializer) {
-      continue;
-    }
-    const literalRegex = /(["'`])((?:\\[\s\S]|(?!\1)[\s\S])*?)\1/g;
-    let literalMatch;
-    while ((literalMatch = literalRegex.exec(initializer.body)) !== null) {
-      entries.push({
-        index: initializer.start + literalMatch.index,
-        command: decodeJsStringLiteral(literalMatch[2]),
-      });
+  if (!/\.\s*map\s*\(/.test(text) || !text.includes("tools.exec_command")) return [];
+  // Keep the delimiters inside strings and comments out of the structural scan.
+  const tokens = [...text.matchAll(/\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`|=>|[A-Za-z_$][\w$]*|[^\s]/g)]
+    .filter(token => !/^\/[/\*]/.test(token[0]));
+  const pairs = new Map();
+  const stack = [];
+  for (const [index, [token]] of tokens.entries()) {
+    if ("[({".includes(token)) stack.push(index);
+    if ("])}".includes(token) && stack.length) {
+      const open = stack.pop();
+      pairs.set(open, index);
+      pairs.set(index, open);
     }
   }
+  const values = tokens.map(token => token[0]);
+  const entries = [];
+  for (let index = 1; index < values.length; index += 1) {
+    if (values[index] !== "." || values[index + 1] !== "map" || values[index + 2] !== "(") continue;
+    const end = pairs.get(index + 2);
+    if (end == null) continue;
+    const async = values[index + 3] === "async";
+    const parameterStart = index + (async ? 4 : 3);
+    const parenthesized = values[parameterStart] === "(";
+    const arrow = parenthesized ? pairs.get(parameterStart) + 1 : parameterStart + 1;
+    if (values[arrow] !== "=>") continue;
+    const parameters = values.slice(parameterStart + Number(parenthesized), arrow - Number(parenthesized));
+    const tuple = parameters[0] === "[" && parameters.at(-1) === "]";
+    const names = tuple ? parameters.slice(1, -1).join("").replace(/,$/, "").split(",") : parameters;
+    if (!names.length || !names.every(name => /^[A-Za-z_$][\w$]*$/.test(name))) continue;
+
+    const callback = text.slice(tokens[arrow].index + 2, tokens[end].index);
+    const exec = /\btools\.exec_command\s*\(\s*\{([\s\S]*?)\}\s*\)/.exec(callback);
+    if (!exec) continue;
+    const properties = exec[1];
+    const field = /(?:\bcmd\b|["']cmd["'])\s*:\s*([A-Za-z_$][\w$]*)\s*(?=,|$)/.exec(properties)?.[1]
+      ?? (/(?:^|,)\s*cmd\s*(?=,|$)/.test(properties) ? "cmd" : null);
+    const fieldIndex = names.indexOf(field);
+    if (fieldIndex === -1) continue;
+    const inline = values[index - 1] === "]" ? pairs.get(index - 1) : null;
+    const receiver = inline == null
+      ? findJsArrayInitializer(text, values[index - 1], tokens[index].index)?.body
+      : text.slice(tokens[inline].index + 1, tokens[index - 1].index);
+    if (receiver == null) continue;
+    const commands = mappedCommandLiterals(receiver, tuple, fieldIndex);
+    const callIndex = tokens[arrow].index + 2 + exec.index;
+    const unordered = async && values.slice(arrow + 1, end)
+      .some((value, offset) => (value === "text" || value === "notify") && values[arrow + 2 + offset] === "(");
+    entries.push(...commands.map((command, offset) => ({
+      index: callIndex + offset / (commands.length + 1),
+      command,
+      unordered,
+    })));
+  }
   return entries;
+}
+
+function mappedCommandLiterals(receiver, tuple, fieldIndex) {
+  const literal = /(?:"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`)/;
+  const row = tuple ? `\\[\\s*${literal.source}(?:\\s*,\\s*${literal.source})*\\s*,?\\s*\\]`
+    : literal.source;
+  const rows = receiver.match(new RegExp(row, "g")) ?? [];
+  const remainder = receiver.replace(new RegExp(row, "g"), "").replace(/[\s,]/g, "");
+  if (remainder || rows.length === 0) return [];
+  const literals = rows.map(row => row.match(new RegExp(literal.source, "g"))?.[fieldIndex]);
+  return literals.every(Boolean) ? literals.map(value => decodeJsStringLiteral(value.slice(1, -1))) : [];
 }
 
 function findJsArrayInitializer(text, variableName, beforeIndex) {
@@ -742,7 +807,11 @@ function escapeRegExp(value) {
   return String(value ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function extractToolCommandBatch(input, context = null) {
+export function extractToolCommandBatch(input, context = null) {
+  return extractToolCommandEntries(input, context).map(entry => entry.command);
+}
+
+function extractToolCommandEntries(input, context) {
   return [
     ...extractToolExecCommandEntries(input),
     ...extractToolWriteStdinArgEntries(input).map((entry) => ({
@@ -750,8 +819,7 @@ function extractToolCommandBatch(input, context = null) {
       command: formatWriteStdinCommand(entry.args, context ?? {}),
     })),
   ]
-    .sort((left, right) => left.index - right.index)
-    .map((entry) => entry.command);
+    .sort((left, right) => left.index - right.index);
 }
 
 function decodeJsStringLiteral(value) {

@@ -59,6 +59,7 @@ import { runCodexGoalHost } from "./codex-goal-host.js";
 import { createClaudeResponseWatchdog } from "./claude-response-watchdog.js";
 import { UnrealAgentEventConverter } from "./unreal-agent-events.js";
 import { StrandsAgentEventConverter } from "./strands-agent-events.js";
+import { AGY_DEFAULT_MODEL, AgyEventConverter, agyModelEffort } from "./agy-events.js";
 import {
   buildSessionIsolationSpawn as buildIsolationSpawn,
   normalizePrivateWriteSettings,
@@ -187,6 +188,7 @@ const DEFAULT_CONFIG = {
   claudePath: "claude",
   claudeDefaultModel: "claude-fable-5",
   claudeCompactOnIncompleteGoal: true,
+  agyPath: "agy",
   antigravityPython: "python3",
   antigravityScriptPath: path.join(RALPH_DIR, "scripts", "antigravity-turn.py"),
   antigravitySdkPath: null,
@@ -255,6 +257,9 @@ const ACTIVE_CHILD_PROCESSES = new Set();
 let shutdownInProgress = false;
 
 function defaultModelForProvider(provider) {
+  if (provider === "agy") {
+    return AGY_DEFAULT_MODEL;
+  }
   if (provider === "claude") {
     return DEFAULT_CONFIG.claudeDefaultModel;
   }
@@ -272,7 +277,8 @@ function resolvePhaseAgentProfile(phase) {
   const provider = override.provider ?? CONFIG.provider;
   const model = override.model ??
     (provider === CONFIG.provider ? CONFIG.model : defaultModelForProvider(provider));
-  const reasoningEffort = override.reasoningEffort ?? CONFIG.reasoningEffort;
+  const reasoningEffort = (provider === "agy" ? agyModelEffort(model) : null) ??
+    override.reasoningEffort ?? CONFIG.reasoningEffort;
   return { provider, model, reasoningEffort };
 }
 
@@ -408,6 +414,13 @@ async function main() {
     continueThreadId = authenticationFailure.threadId;
     log(`Resuming credential-interrupted Codex turn ${state.activeTurn.turnNumber}; keeping its goal and accounting.`);
   }
+  const resumeAgyGoal = CONFIG.loopGoalsEnabled && startupAgentProfile.provider === "agy" &&
+    sameAgentProfile(state.activeTurn?.agent, startupAgentProfile) &&
+    state.activeTurn.turnNumber === (state.turnsCompleted ?? 0) + 1;
+  if (resumeAgyGoal && !configuredThreadId && !continueThreadId) {
+    continueThreadId = state.threadId;
+    log(`Returning unfinished Antigravity CLI turn ${state.activeTurn.turnNumber} to native goal mode.`);
+  }
   if (process.argv.includes("--continue") && !configuredThreadId && !continueThreadId) {
     continueThreadId = state.threadId ?? (await findLatestEventLogThreadId());
     if (continueThreadId) {
@@ -433,7 +446,7 @@ async function main() {
   // With --continue, the resumed attempt re-enters the interrupted turn, so
   // keep the state's completed-turn count instead of bumping past the partial
   // turn already present in the event log.
-  let turnNumber = persistedLimitResume || continueThreadId
+  let turnNumber = persistedLimitResume || continueThreadId || resumeAgyGoal
     ? persistedLimitResume?.turnNumber
       ? persistedLimitResume.turnNumber - 1
       : state.turnsCompleted ?? 0
@@ -527,18 +540,21 @@ async function main() {
     const activeStageForTurn = getStateActiveStageAfterTest(testStatus);
     const activeSubsetForTurn = getStateActiveSubsetAfterTest(testStatus, state);
     const computedCleanupOnlyTurn = phaseStatus.allRequiredPassed && !gitStatus.clean;
-    const resumedTurnContext = continueThreadId || compilerSafetyRecovery
-      ? getMatchingActiveTurnContext(state, {
-        turnNumber: turnNumber + 1,
-        phase,
-        stage: activeStageForTurn,
-        subset: activeSubsetForTurn,
-      })
-      : null;
+    const resumedTurnContext = resumeAgyGoal && state.activeTurn?.turnNumber === turnNumber + 1 &&
+      state.activeTurn.phase === phase.name
+      ? state.activeTurn
+      : continueThreadId || compilerSafetyRecovery
+        ? getMatchingActiveTurnContext(state, {
+          turnNumber: turnNumber + 1,
+          phase,
+          stage: activeStageForTurn,
+          subset: activeSubsetForTurn,
+        })
+        : null;
     const cleanupOnlyTurn = resumedTurnContext?.cleanupOnly ?? computedCleanupOnlyTurn;
     if (resumedTurnContext && resumedTurnContext.cleanupOnly !== computedCleanupOnlyTurn) {
       log(
-        `${compilerSafetyRecovery ? "Compiler recovery" : "--continue"}: preserving original turn ${turnNumber + 1} start classification ` +
+        `${compilerSafetyRecovery ? "Compiler recovery" : resumeAgyGoal ? "Antigravity CLI recovery" : "--continue"}: preserving original turn ${turnNumber + 1} start classification ` +
           `(cleanupOnly=${resumedTurnContext.cleanupOnly ? "true" : "false"}, ` +
           `startedClean=${resumedTurnContext.startedClean ? "true" : "false"}) ` +
           `despite current worktree cleanupOnly=${computedCleanupOnlyTurn ? "true" : "false"}.`,
@@ -1952,6 +1968,11 @@ function attachPortableGoalPrompt(prompt, goal, agentProfile = null) {
     return prompt;
   }
 
+  if (provider === "agy") {
+    // AgyThread supplies the objective and turn instructions to native /goal.
+    return prompt;
+  }
+
   if (provider === "claude") {
     // Claude Code has goal mode built in, so the goal is delivered through the
     // native `/goal` command instead of prompt text. ClaudeThread sends
@@ -1967,7 +1988,7 @@ function attachPortableGoalPrompt(prompt, goal, agentProfile = null) {
     "## Ralph Portable Goal",
     "",
     "This is the active Ralph loop goal. Treat it as mandatory state for this turn.",
-    provider === "codex" || provider === "unreal" || provider === "strands"
+    provider !== "antigravity"
       ? "Ralph will verify the external checks after this turn; keep working until the goal and prompt criteria are actually satisfied."
       : "Use `get_ralph_goal` if you need the current goal repeated. Use `report_ralph_progress` for notable progress. Call `complete_ralph_goal` only when you believe the goal is ready for Ralph's external checks; Ralph will still verify with real commands before advancing.",
     "",
@@ -3065,13 +3086,14 @@ function sessionIsolationEnabled() {
 
 function buildSessionIsolationSpawn(command, args, options, writableDirs = [], fdFiles = [], provider = null) {
   const isolation = CONFIG?.sessionIsolation ?? DEFAULT_CONFIG.sessionIsolation;
+  const providerDirectories = provider ? providerStateDirectories(provider) : [];
   return buildIsolationSpawn(command, args, {
     isolation,
     cwd: options.cwd || process.cwd(),
     writableDirectories: isolation.privateWriteDir
       ? uniqueExistingishPaths([CONFIG.workdir, ...CONFIG.additionalDirectories, ...writableDirs])
-      : sessionIsolationWritableDirs(writableDirs),
-    providerDirectories: provider ? providerStateDirectories(provider) : [],
+      : sessionIsolationWritableDirs([...writableDirs, ...(provider === "agy" ? providerDirectories : [])]),
+    providerDirectories,
     privateWriteSettings: { workdir: CONFIG.workdir, stateDir: CONFIG.stateDir },
     fdFiles,
   });
@@ -3086,7 +3108,15 @@ function providerStateDirectories(provider = null) {
     ...(!provider || provider === "unreal" || provider === "strands" ? [process.env.OPENAI_CODEX_AUTH_FILE] : []),
     ...(!provider || provider === "claude"
       ? [process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude"), path.join(home, ".claude.json")] : []),
+    ...(!provider || provider === "agy" ? agyStateDirectories(home) : []),
   ]);
+}
+
+function agyStateDirectories(home) {
+  return [
+    path.join(home, ".gemini", "antigravity-cli"),
+    path.join(process.env.XDG_CONFIG_HOME ?? path.join(home, ".config"), "antigravity"),
+  ];
 }
 
 function sessionIsolationWritableDirs(extraDirs = []) {
@@ -4093,7 +4123,7 @@ async function prepareLoopGoalForTurn({
     ? truncateGoalObjective(`${COMPILER_RECOVERY_SCOPE}\n\n${phaseObjective}`)
     : phaseObjective;
   if (agentProfile.provider !== "codex") {
-    return preparePortableLoopGoalForTurn({ threadId, turnNumber, agentProfile, objective });
+    return prepareRalphLoopGoalForTurn({ threadId, turnNumber, agentProfile, objective });
   }
 
   try {
@@ -4133,7 +4163,7 @@ async function prepareLoopGoalForTurn({
     });
   } catch (error) {
     log(`Failed to set Codex loop goal; using portable prompt goal: ${formatErrorMessage(error)}`);
-    return preparePortableLoopGoalForTurn({ threadId, turnNumber, agentProfile, objective });
+    return prepareRalphLoopGoalForTurn({ threadId, turnNumber, agentProfile, objective });
   }
 }
 
@@ -4144,6 +4174,11 @@ async function completeLoopGoalIfPresent(
   agentProfile,
 ) {
   if (!CONFIG.loopGoalsEnabled || !threadId) {
+    return;
+  }
+
+  if (agentProfile.provider === "agy") {
+    // The CLI must report completion before Ralph consumes the turn.
     return;
   }
 
@@ -4178,28 +4213,29 @@ async function completeLoopGoalIfPresent(
   await completePortableLoopGoalIfPresent(threadId, testStatus, turnNumber);
 }
 
-async function preparePortableLoopGoalForTurn({ threadId, turnNumber, agentProfile, objective }) {
+async function prepareRalphLoopGoalForTurn({ threadId, turnNumber, agentProfile, objective }) {
   // These providers mint their own conversation/session ids on the first turn,
   // so leave the thread id unset until the provider reports it.
   const activeThreadId =
     threadId ??
-    (["antigravity", "claude", "codex"].includes(agentProfile.provider)
+    (["agy", "antigravity", "claude", "codex"].includes(agentProfile.provider)
       ? null
       : generateProviderThreadId(agentProfile.provider));
   const startedThread = !threadId;
+  const nativeAgyGoal = agentProfile.provider === "agy";
   const now = new Date().toISOString();
   const goal = {
     id: `ralph-goal-${turnNumber}`,
-    provider: "ralph-portable",
+    provider: nativeAgyGoal ? "agy" : "ralph-portable",
     threadId: activeThreadId,
     objective,
     status: "active",
     createdAt: now,
     updatedAt: now,
-    ...(CONFIG.goalTokenBudget != null ? { tokenBudget: CONFIG.goalTokenBudget } : {}),
+    ...(!nativeAgyGoal && CONFIG.goalTokenBudget != null ? { tokenBudget: CONFIG.goalTokenBudget } : {}),
   };
-  await writePortableGoalState(goal);
-  log(`Set portable loop goal: ${previewText(goal.objective)}`);
+  if (!nativeAgyGoal) await writePortableGoalState(goal);
+  log(`Set ${nativeAgyGoal ? "Antigravity CLI" : "portable"} loop goal: ${previewText(goal.objective)}`);
   return { threadId: activeThreadId, goal, startedThread };
 }
 
@@ -5357,6 +5393,9 @@ function createAgentBackend(provider = CONFIG.provider) {
   if (provider === "strands") {
     return new StrandsAgent();
   }
+  if (provider === "agy") {
+    return new AgyAgent();
+  }
   if (provider === "antigravity") {
     return new Antigravity(buildAntigravityOptions());
   }
@@ -5464,6 +5503,117 @@ class UnrealAgentThread {
     }
     for (const event of converter.completePendingCommands()) yield event;
     yield { type: "turn.completed", usage: converter.usage };
+  }
+}
+
+class AgyAgent {
+  startThread(options = {}) {
+    return new AgyThread(options);
+  }
+
+  resumeThread(id, options = {}) {
+    return new AgyThread(options, id);
+  }
+}
+
+class AgyThread {
+  constructor(options, id = null) {
+    this.options = options;
+    this.id = id;
+  }
+
+  async runStreamed(input, options = {}) {
+    return { events: this.runEvents(input, options) };
+  }
+
+  async *runEvents(input, { signal, goal, turnNumber }) {
+    const { prompt, images } = normalizeCodexInput(input);
+    if (images.length) throw new Error("agy turns currently accept text prompts only");
+    const { workingDirectory, model, modelReasoningEffort, sandboxMode, approvalPolicy,
+      networkAccessEnabled, webSearchEnabled, additionalDirectories = [] } = this.options;
+    const args = [
+      "--input-format", "stream-json", "--output-format", "stream-json",
+      `--disable-slash-commands=${!goal}`, "--model", model,
+    ];
+    const effort = { minimal: "low", none: "low" }[modelReasoningEffort] ?? modelReasoningEffort;
+    if (effort && !agyModelEffort(model)) args.push("--effort", effort);
+    if (this.id) args.push("--conversation", this.id);
+    for (const dir of additionalDirectories) args.push("--add-dir", dir);
+
+    const readOnly = sandboxMode === "read-only";
+    const sandboxed = sandboxMode !== "danger-full-access" || networkAccessEnabled === false;
+    const settings = {};
+    const deny = [];
+    if (webSearchEnabled === false || networkAccessEnabled === false) {
+      deny.push("read_url(*)", "execute_url(*)");
+    }
+    if (readOnly) deny.push("write_file(*)", "command(*)", "mcp(*)");
+    if (deny.length) settings.permissions = { deny };
+    if (readOnly) args.push("--mode", "plan");
+    if (sandboxed) {
+      args.push("--sandbox");
+      settings.toolPermission = "proceed-in-sandbox";
+    } else if (approvalPolicy === "never") {
+      args.push("--dangerously-skip-permissions");
+    } else {
+      settings.toolPermission = "strict";
+    }
+    if (Object.keys(settings).length) args.push("--settings", JSON.stringify(settings));
+
+    const child = spawnTracked(CONFIG.agyPath, args, {
+      cwd: workingDirectory,
+      isolateSession: true,
+      isolationProvider: "agy",
+      isolationWritableDirs: [workingDirectory],
+      limitResources: true,
+      signal,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const converter = new AgyEventConverter(model, this.id, { requireGoalCompletion: Boolean(goal) });
+    let stderr = "";
+    child.stderr.setEncoding("utf8").on("data", (chunk) => {
+      stderr = (stderr + chunk).slice(-4000);
+    });
+    let stdinError = null;
+    child.stdin.on("error", (error) => { stdinError = error; });
+    const exit = new Promise((resolve) => {
+      child.once("error", (error) => resolve({ error }));
+      child.once("close", (code, signal) => resolve({ code, signal }));
+    });
+    const content = goal ? `/goal ${goal.objective}\n\n${prompt}` : prompt;
+    child.stdin.end(JSON.stringify({ event: "user", message: { content } }) + "\n");
+    for await (const line of readline.createInterface({ input: child.stdout, crlfDelay: Infinity })) {
+      if (!line.trim()) continue;
+      let record;
+      try {
+        record = JSON.parse(line);
+      } catch {
+        converter.error ??= `agy emitted invalid JSONL: ${line.slice(0, 200)}`;
+        continue;
+      }
+      for (const event of converter.convert(record)) {
+        if (event.type === "thread.started") this.id = event.thread_id;
+        yield event;
+      }
+    }
+    const result = await exit;
+    const failure = result.error?.message ?? (result.code !== 0
+      ? `agy exited ${result.signal ?? result.code}${stderr.trim() ? `: ${stderr.trim()}` : ""}`
+      : stdinError?.message ?? null);
+    const events = converter.finish(failure);
+    const terminal = events.at(-1);
+    if (terminal.type === "turn.failed") {
+      terminal.error.exitCode = result.code;
+      terminal.error.killedBySignal = result.signal;
+    } else if (goal) {
+      yield buildRalphGoalEventRecord({
+        action: "complete",
+        goal: { ...goal, threadId: this.id, status: "complete", updatedAt: new Date().toISOString() },
+        threadId: this.id,
+        turnNumber,
+      }).event;
+    }
+    yield* events;
   }
 }
 
@@ -6084,7 +6234,7 @@ class ClaudeThread {
     // records so the viz can show usage while a turn is still running.
     this._usageBase = emptyCodexUsage();
     this._turnAccruedUsage = emptyCodexUsage();
-    this._countedUsageRequests = new Set();
+    this._usageByMessage = new Map();
   }
 
   get id() {
@@ -6189,7 +6339,6 @@ class ClaudeThread {
             compactResult.totalCostUsd,
           );
           this._usageBase = addCodexUsage(this._usageBase, compactUsage);
-          this._countedUsageRequests.clear();
           yield {
             type: "codex.session.token_count",
             thread_id: this._id,
@@ -6326,6 +6475,7 @@ class ClaudeThread {
     let lastThinkingLogAt = 0;
     let rateLimitInfo = null;
     let sawModelActivity = false;
+    let rootMessageId = null;
     for await (const line of lines) {
       let event;
       try {
@@ -6333,6 +6483,12 @@ class ClaudeThread {
       } catch (error) {
         throw new Error(`Failed to parse Claude JSON event: ${line}`, { cause: error });
       }
+      const messageDelta = event.type === "stream_event" && event.event?.type === "message_delta"
+        ? event.event : null;
+      if (event.type === "stream_event" && !event.parent_tool_use_id && event.event?.type === "message_start") {
+        rootMessageId = event.event.message?.id ?? null;
+      }
+      if (event.type === "stream_event" && !messageDelta) continue;
       if (event.type === "rate_limit_event" && event.rate_limit_info) {
         rateLimitInfo = event.rate_limit_info;
         continue;
@@ -6356,29 +6512,36 @@ class ClaudeThread {
       if (event.type === "assistant" && event.message?.model !== "<synthetic>") {
         sawModelActivity = true;
       }
-      const requestUsage = event.type === "assistant" ? event.message?.usage : null;
-      if (requestUsage) {
-        // Emit live cumulative usage per API request, in the same shape as
-        // Codex session token_count records, so the viz tracks usage mid-turn.
-        // Per-request output counts are point-in-time snapshots; the exact
-        // totals from the result event correct them at turn end.
-        const requestId = event.request_id ?? event.message?.id ?? null;
-        if (!requestId || !this._countedUsageRequests.has(requestId)) {
-          if (requestId) {
-            this._countedUsageRequests.add(requestId);
+      const requestUsage = messageDelta?.usage ?? (event.type === "assistant" &&
+        event.message?.model !== "<synthetic>" ? event.message?.usage : null);
+      if (!event.parent_tool_use_id && requestUsage) {
+        // Assistant blocks often carry the message-start estimate. Apply the
+        // completed message's cumulative usage to the same API message ID.
+        const messageId = messageDelta ? event.api_message_id ?? rootMessageId
+          : event.message?.id ?? event.request_id;
+        const previous = this._usageByMessage.get(messageId);
+        if (messageDelta ? messageId : !previous) {
+          const current = { ...previous, ...requestUsage };
+          if (messageId) this._usageByMessage.set(messageId, current);
+          const delta = claudeUsageToCodexShape(current);
+          const credited = claudeUsageToCodexShape(previous);
+          for (const key of Object.keys(delta)) {
+            delta[key] -= credited[key];
           }
-          this._turnAccruedUsage = addCodexUsage(this._turnAccruedUsage, claudeUsageToCodexShape(requestUsage));
-          yield {
-            type: "codex.session.token_count",
-            thread_id: this._id,
-            usage: addCodexUsage(this._usageBase, this._turnAccruedUsage),
-          };
+          if (Object.values(delta).some((value) => value !== 0)) {
+            this._turnAccruedUsage = addCodexUsage(this._turnAccruedUsage, delta);
+            yield {
+              type: "codex.session.token_count",
+              thread_id: this._id,
+              usage: addCodexUsage(this._usageBase, this._turnAccruedUsage),
+            };
+          }
         }
       }
       if (event.type === "result" && !event.is_error && event.subtype === "success") {
         this._usageBase = addCodexUsage(this._usageBase, claudeUsageToCodexShape(event.usage));
         this._turnAccruedUsage = emptyCodexUsage();
-        this._countedUsageRequests.clear();
+        this._usageByMessage.clear();
         yield {
           type: "codex.session.token_count",
           thread_id: this._id,
@@ -6443,7 +6606,7 @@ class ClaudeThread {
   settleAccruedUsage() {
     this._usageBase = addCodexUsage(this._usageBase, this._turnAccruedUsage);
     this._turnAccruedUsage = emptyCodexUsage();
-    this._countedUsageRequests.clear();
+    this._usageByMessage.clear();
   }
 }
 
@@ -6895,7 +7058,7 @@ function claudeUsageToCodexShape(usage, totalCostUsd) {
     input_tokens: input + cacheRead + cacheCreation,
     cached_input_tokens: cacheRead,
     output_tokens: output,
-    reasoning_output_tokens: 0,
+    reasoning_output_tokens: usage?.output_tokens_details?.thinking_tokens ?? 0,
     total_tokens: input + cacheRead + cacheCreation + output,
     ...(Number.isFinite(totalCostUsd) ? { total_cost_usd: totalCostUsd } : {}),
   };
@@ -7034,6 +7197,7 @@ class ClaudeExec {
       "--output-format",
       "stream-json",
       "--verbose",
+      "--include-partial-messages",
     ];
     let appendSystemPromptTempPath = null;
     const appendSystemPromptViaFd = Boolean(args.appendSystemPrompt) && process.platform !== "win32";
@@ -7647,6 +7811,7 @@ async function collectStreamedTurn(events, options = {}) {
   if (turnFailure) {
     throw buildStreamedTurnError(turnFailure.message, {
       threadId, turnNumber, codexErrorInfo: turnFailure.codexErrorInfo ?? turnFailure.codex_error_info,
+      exitCode: turnFailure.exitCode, killedBySignal: turnFailure.killedBySignal,
     });
   }
   if (pendingReconnect) {
@@ -7658,11 +7823,15 @@ async function collectStreamedTurn(events, options = {}) {
   return { items, finalResponse, usage, threadId };
 }
 
-function buildStreamedTurnError(message, { threadId = null, turnNumber = null, codexErrorInfo } = {}) {
+function buildStreamedTurnError(message, {
+  threadId = null, turnNumber = null, codexErrorInfo, exitCode, killedBySignal,
+} = {}) {
   const error = new Error(message);
   error.threadId = threadId;
   error.turnNumber = turnNumber;
   if (codexErrorInfo != null) error.codexErrorInfo = codexErrorInfo;
+  if (exitCode != null) error.exitCode = exitCode;
+  if (killedBySignal != null) error.killedBySignal = killedBySignal;
   return error;
 }
 
@@ -7696,14 +7865,9 @@ async function loadConfig() {
   const model =
     process.env.RALPH_MODEL ??
     fileConfig.model ??
-    (provider === "antigravity"
-      ? DEFAULT_CONFIG.antigravityDefaultModel
-      : provider === "claude"
-        ? DEFAULT_CONFIG.claudeDefaultModel
-        : provider === "strands"
-          ? DEFAULT_CONFIG.strandsDefaultModel
-        : DEFAULT_CONFIG.model);
+    defaultModelForProvider(provider);
   const reasoningEffort =
+    (provider === "agy" ? agyModelEffort(model) : null) ??
     process.env.RALPH_REASONING_EFFORT ??
     fileConfig.reasoningEffort ??
     DEFAULT_CONFIG.reasoningEffort;
@@ -7884,6 +8048,7 @@ async function loadConfig() {
     ),
     strandsStateDir,
     claudePath: process.env.RALPH_CLAUDE_PATH ?? fileConfig.claudePath ?? DEFAULT_CONFIG.claudePath,
+    agyPath: process.env.RALPH_AGY_PATH ?? fileConfig.agyPath ?? DEFAULT_CONFIG.agyPath,
     claudeCompactOnIncompleteGoal: parseBoolean(
       process.env.RALPH_CLAUDE_COMPACT_ON_INCOMPLETE_GOAL ??
         fileConfig.claudeCompactOnIncompleteGoal,
@@ -9368,6 +9533,9 @@ function generateProviderThreadId(provider) {
 }
 
 function formatProviderLabel(provider) {
+  if (provider === "agy") {
+    return "Antigravity CLI";
+  }
   if (provider === "codex") {
     return "Codex";
   }
@@ -9797,10 +9965,10 @@ function normalizeStageList(value, label) {
 
 function normalizeProvider(value) {
   const provider = String(value ?? "").trim().toLowerCase();
-  if (provider === "codex" || provider === "antigravity" || provider === "claude" || provider === "unreal" || provider === "strands") {
+  if (["codex", "agy", "antigravity", "claude", "unreal", "strands"].includes(provider)) {
     return provider;
   }
-  throw new Error("Config provider must be `codex`, `antigravity`, `claude`, `unreal`, or `strands`");
+  throw new Error("Config provider must be `codex`, `agy`, `antigravity`, `claude`, `unreal`, or `strands`");
 }
 
 function normalizeSessionIsolation(value) {

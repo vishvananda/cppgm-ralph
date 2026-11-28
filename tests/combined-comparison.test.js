@@ -5,10 +5,12 @@ import vm from "node:vm";
 
 const app = readFileSync(new URL("../ralph-viz/app.js", import.meta.url), "utf8");
 const source = app.match(/^function scheduleCombinedComparisonPanel\([\s\S]*?^\}/m)[0];
+const selectCohort = app.match(/^function rustgmV1ComparisonRuns\([\s\S]*?^\}/m)[0];
 
 function fixture() {
   const pending = [];
   const rendered = [];
+  const requests = [];
   const context = vm.createContext({
     state: { combinedComparison: null },
     RUN_COMPARISON_REFRESH_MS: 60000,
@@ -18,12 +20,31 @@ function fixture() {
     runComparisonThrough: { disabled: false },
     disposeComparisonCharts() {},
     isCombinedView: () => true,
-    loadComparison: () => new Promise(resolve => pending.push(resolve)),
+    loadComparison: options => {
+      requests.push(options);
+      return new Promise(resolve => pending.push(resolve));
+    },
     renderCombinedComparisonPanel: async entry => rendered.push(entry.data),
   });
-  vm.runInContext(source, context);
-  return { context, pending, rendered };
+  vm.runInContext(source + "\n" + selectCohort, context);
+  return { context, pending, rendered, requests };
 }
+
+test("the live RustGM graph requests one run per V1 profile without a published baseline", () => {
+  const { context, requests } = fixture();
+  const runs = [
+    { id: "v9literal-v0114-gpt-6.2-sol-high/run" },
+    { id: "v1neon-gemini-4-neon-xhigh/run" },
+    { id: "v1sol-gpt-6.2-sol-xhigh/run" },
+    { id: "v1sol-gpt-6.2-sol-high/run" },
+    { id: "v1opus-claude-opus-5-5-xhigh/run" },
+  ];
+  const cohort = context.rustgmV1ComparisonRuns(runs);
+  assert.deepEqual(Array.from(cohort, run => run.id), [runs[2].id, runs[1].id, runs[4].id]);
+  context.scheduleCombinedComparisonPanel(cohort, { localOnly: true });
+  assert.equal(requests[0].localOnly, true);
+  assert.equal(requests[0].runs, cohort);
+});
 
 test("combined card refreshes share a pending comparison and reuse fresh results", async () => {
   const { context, pending, rendered } = fixture();
