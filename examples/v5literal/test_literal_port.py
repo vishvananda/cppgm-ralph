@@ -168,7 +168,7 @@ class UnsafeAndFinalTests(unittest.TestCase):
                 patch.object(port_check.clone_check, 'completed_stages', return_value=0) as stages, \
                 patch.object(port_check.clone_check, 'course', return_value=True) as debug:
             self.assertTrue(port_check.final())
-            stages.assert_called_once_with(33)
+            stages.assert_called_once_with(33, batch_course=True)
             self.assertEqual([call.args for call in debug.call_args_list],
                              [('pa8', 'test-debuginfo'), ('pa32', 'test-debuginfo'), ('pa33', 'test-debuginfo')])
 

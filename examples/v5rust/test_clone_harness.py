@@ -68,6 +68,104 @@ class RustAuditTests(unittest.TestCase):
         self.assertEqual(self.inspect(dispatch), [])
 
 
+class BatchedParityTests(unittest.TestCase):
+    def test_driver_comparison_uses_the_same_host_headers_for_both_compilers(self):
+        default = '--gcc-install-dir=/validation/gcc'
+        explicit = '--gcc-install-dir=/fixture/gcc'
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(clone_adapter.SETTINGS, {'validation_gcc_install_dir': '/validation/gcc'}), \
+                patch.dict('os.environ', {'V5RUST_TRACE': str(Path(directory) / 'trace.jsonl')}), \
+                patch.object(clone_adapter, 'run', return_value=(0, b'', b'')) as run:
+            clone_adapter.compare_invocation(clone_adapter.DRIVER_TOOL, ['-E'], b'', {})
+            clone_adapter.compare_invocation(clone_adapter.DRIVER_TOOL, [explicit, '-E'], b'', {})
+        self.assertEqual([call.args[0][1:] for call in run.call_args_list],
+                         [[default, '-E'], [default, '-E'], [explicit, '-E'], [explicit, '-E']])
+
+    def test_v9_configures_course_supervisor_and_wasm_tools(self):
+        with patch.object(clone_common, 'COURSE_LAYOUT', {'id': 'v9'}), \
+                patch.object(clone_common, 'REFERENCE', Path('/oracle')), \
+                patch.object(clone_common, 'ROOT', Path('/checkout')), \
+                patch.object(clone_common, 'DRIVER_TOOL', 'cppgm'), \
+                patch.dict(clone_common.SETTINGS, {'validation_path': '/configured/tools'}):
+            env = clone_common.clean_env()
+            self.assertEqual(env['CPPGM_TEST_SUPERVISOR'], '/oracle/dev/cppgm')
+            self.assertEqual(env['CPPGM_DRIVER_REF_APP'], '/oracle/dev/cppgm')
+            self.assertEqual(env['PATH'], '/checkout/obj/wasm-tools/bin:/configured/tools')
+            self.assertIn(f'CPPGM_TEST_APP={clone_check.CONTROL / "bin/lowir2native"}',
+                          clone_check.routes('pa37'))
+
+    def test_receipts_identify_stdin_and_reject_ambiguous_paths(self):
+        root = Path('/checkout/pa1')
+        first = str(root / 'tests/first.t')
+        second = str(root / 'tests/second.t')
+        self.assertEqual(clone_adapter.invocation_case([], first, [], root), 'tests/first.t')
+        self.assertEqual(clone_adapter.invocation_case([first], None, [], root), 'tests/first.t')
+        self.assertEqual(clone_adapter.invocation_case([first + '.1', first + '.2'], None, [], root),
+                         'tests/first.t')
+        obj = str(root / 'tests/first.my.batch-123.1.obj')
+        self.assertEqual(clone_adapter.invocation_case([obj], None, [], root, 'batch-123'), 'tests/first.t')
+        self.assertIsNone(clone_adapter.invocation_case([first, second], None, [], root))
+        self.assertIsNone(clone_adapter.invocation_case([first], None, [Path(first)], root))
+        self.assertIsNone(clone_adapter.invocation_case([], '/different/tests/first.t', [], root))
+
+    def test_batch_credits_only_fixtures_with_assertions_and_receipts(self):
+        cases = ['tests/proven.t', 'tests/no-comparison.t', 'tests/no-verdict.t', 'tests/missing-anchor.t']
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+
+            def batch(stage, target, directory, *, report_cases):
+                self.assertEqual((stage, target, report_cases), ('pa1', 'test', True))
+                (directory / 'course.log').write_text('tests/proven.t: PASS\ntests/no-comparison.t: PASS\n')
+                return True, [{'case': cases[0], 'match': True}, {'case': cases[2], 'match': True}]
+
+            def focused(stage, case, self_check):
+                self.assertEqual(stage, 'pa1')
+                self.assertFalse(self_check)
+                return {'case': case, 'passed': case != cases[3], 'trace': 'trace', 'log': 'log'}
+
+            with patch.object(clone_check, 'ARTIFACTS', root), \
+                    patch.object(clone_check, 'stage_cases', return_value=cases), \
+                    patch.object(clone_check, 'run_course_stage', side_effect=batch), \
+                    patch.object(clone_check, 'file_digest', return_value='hash'), \
+                    patch.object(clone_check, 'execute_case', side_effect=focused) as runner, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertFalse(clone_check.parity_stage('pa1'))
+            self.assertCountEqual([call.args[1] for call in runner.call_args_list], cases[1:])
+            report = json.loads((root / 'results/pa1.json').read_text())
+            self.assertEqual([row['case'] for row in report['results']], cases)
+            receipt = Path(report['results'][0]['trace'])
+            self.assertEqual(json.loads(receipt.read_text()), {'case': cases[0], 'match': True})
+
+    def test_batch_failure_stops_stage(self):
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(clone_check, 'ARTIFACTS', Path(temp)), \
+                patch.object(clone_check, 'run_course_stage', return_value=(False, [])), \
+                patch.object(clone_check, 'execute_case') as focused:
+            self.assertFalse(clone_check.parity_stage('pa1'))
+            focused.assert_not_called()
+
+    def test_optional_course_failure_uses_the_original_focused_gate(self):
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(clone_check, 'ARTIFACTS', Path(temp)), \
+                patch.object(clone_check, 'run_course_stage', return_value=(False, [])), \
+                patch.object(clone_check, 'stage_check', return_value=True) as focused:
+            self.assertTrue(clone_check.parity_stage('pa37', course_required=False))
+            focused.assert_called_once_with('pa37', summarize=False)
+
+    def test_course_rejects_run_specific_failure_marker(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+
+            def run(*args, **kwargs):
+                (root / '.test_failed.batch-123').touch()
+                return 0, b'', b''
+
+            with patch.object(clone_common, 'run', side_effect=run):
+                self.assertFalse(clone_common.run_course(
+                    ['make', 'test'], cwd=root, artifacts=root / 'evidence',
+                    env={'CPPGM_TEST_RUN_ID': 'batch-123'}))
+
+
 class StageInventoryTests(unittest.TestCase):
     def test_build_hook_requires_all_reviewed_inputs_and_default_entry(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -443,6 +541,20 @@ class ComparisonTests(unittest.TestCase):
         self.assertTrue(clone_bootstrap.compare(original, dict(original)))
         self.assertFalse(clone_bootstrap.compare(original, {**original, "objects": {"a.o": "x", "extra.o": "z"}}))
         self.assertFalse(clone_bootstrap.compare(original, {**original, "binaries": {"cppgm++": "different"}}))
+
+    def test_bootstrap_seed_alias_reuses_the_frozen_executable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            reference = base / 'reference'
+            driver = reference / 'dev' / clone_bootstrap.DRIVER_TOOL
+            driver.parent.mkdir(parents=True)
+            driver.touch()
+            with patch.object(clone_bootstrap, 'BASE', base), \
+                    patch.object(clone_bootstrap, 'REFERENCE', reference):
+                seed = clone_bootstrap.pinned_seed()
+                self.assertEqual(seed, base / 'pinned-seed')
+                self.assertEqual(seed.readlink(), driver)
+                self.assertEqual(clone_bootstrap.pinned_seed(), seed)
 
     def test_matching_compiler_bytes_do_not_excuse_course_checker_failure(self):
         with tempfile.TemporaryDirectory() as directory:

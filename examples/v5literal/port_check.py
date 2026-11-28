@@ -125,7 +125,7 @@ def final():
     if not progress() or checks():
         return False
     clone_check.ACTIVE_STAGE = max(common.correctness_numbers())
-    if clone_check.completed_stages(max(common.correctness_numbers())):
+    if clone_check.completed_stages(max(common.correctness_numbers()), batch_course=True):
         return False
     return all(clone_check.course(stage, 'test-debuginfo') for stage in common.DEBUG_STAGES)
 

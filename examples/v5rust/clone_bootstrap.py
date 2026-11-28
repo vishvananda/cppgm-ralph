@@ -5,7 +5,7 @@ from pathlib import Path
 import shutil
 import sys
 
-from clone_common import (ARTIFACTS, CONTROL, REFERENCE, ROOT, TOOLS, candidate_path,
+from clone_common import (ARTIFACTS, CONTROL, COURSE_LAYOUT, REFERENCE, ROOT, TOOLS, candidate_path,
                           BOOTSTRAP_STAGE, CORRECTNESS_STAGES, DEBUG_STAGES, DRIVER_TOOL,
                           primary_tool, correctness_numbers,
                           file_digest, run, run_course, write_json)
@@ -29,7 +29,24 @@ def prepare():
         if not target.exists():
             shutil.copytree(REFERENCE / f"pa{number}", target,
                             ignore=shutil.ignore_patterns("*.my*", "*.check*", ".test_failed"))
+    if performance_stage := COURSE_LAYOUT.get("performance_stage"):
+        target = WORK / performance_stage
+        if not target.exists():
+            target.symlink_to(REFERENCE / performance_stage, target_is_directory=True)
     SAVED.mkdir(parents=True, exist_ok=True)
+
+
+def pinned_seed():
+    # A separate filename keeps Make from implicitly rebuilding the frozen driver.
+    reference_driver = REFERENCE / "dev" / DRIVER_TOOL
+    seed = BASE / "pinned-seed"
+    try:
+        seed.symlink_to(reference_driver)
+    except FileExistsError:
+        pass
+    if not seed.is_symlink() or seed.resolve() != reference_driver.resolve() or not seed.is_file():
+        raise RuntimeError(f"Invalid frozen bootstrap seed: {seed}")
+    return seed
 
 
 def recipe(compiler, target="all"):
@@ -72,7 +89,7 @@ def generation(name, compiler):
 def baseline():
     prepare()
     saved = SAVED / "C1/receipt.json"
-    seed = REFERENCE / "dev" / DRIVER_TOOL
+    seed = pinned_seed()
     if saved.exists():
         previous = json.loads(saved.read_text())
         if previous["compiler_sha256"] == file_digest(seed) and previous["exit"] == 0:
@@ -141,7 +158,7 @@ def final():
         return False
     # A release proof rebuilds C1 too; cached objects cannot establish it.
     prepare()
-    first = generation("C1", REFERENCE / "dev" / DRIVER_TOOL)
+    first = generation("C1", pinned_seed())
     if first["exit"]:
         return False
     second = generation("C2", SAVED / "C1/bin" / (DRIVER_TOOL + "-self"))

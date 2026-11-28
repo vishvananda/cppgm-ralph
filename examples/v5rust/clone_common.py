@@ -23,6 +23,8 @@ TOOLS = ("pptoken", "posttoken", "ppexpr", "preproc", DRIVER_TOOL, "abimangle", 
 
 
 def primary_tool(number):
+    if COURSE_LAYOUT.get("id") == "v9" and number == 37:
+        return "lowir2native"
     return {1: "pptoken", 2: "posttoken", 3: "ppexpr", 4: "preproc", 8: "lowir",
             9: "abimangle", 24: "lowir2native", IR_OPT_STAGE: "lowiropt",
             BACKEND_OPT_STAGE: "lowir2native"}.get(number, DRIVER_TOOL)
@@ -56,6 +58,13 @@ def clean_env():
                PYTHONDONTWRITEBYTECODE="1")
     if SETTINGS.get("validation_path"):
         env["PATH"] = SETTINGS["validation_path"]
+    if COURSE_LAYOUT.get("id") == "v9":
+        # The resource supervisor runs the differential compiler commands under limits.
+        reference_driver = str(REFERENCE / "dev" / DRIVER_TOOL)
+        env["CPPGM_TEST_SUPERVISOR"] = reference_driver
+        env["CPPGM_DRIVER_REF_APP"] = reference_driver
+        wasm_tools = ROOT / "obj/wasm-tools/bin"
+        env["PATH"] = os.pathsep.join((str(wasm_tools), env.get("PATH", os.defpath)))
     return env
 
 
@@ -89,14 +98,19 @@ def run_course(command, *, cwd, artifacts, env=None):
     marker.unlink(missing_ok=True)
     environment = dict(clean_env() if env is None else env)
     environment["CPPGM_TEST_COUNTS_FILE"] = str(counts)
+    run_id = environment.get("CPPGM_TEST_RUN_ID")
+    run_marker = cwd / f".test_failed.{run_id}" if run_id else marker
     code, out, err = run(command, cwd=cwd, env=environment, timeout=3600)
     (artifacts / "course.log").write_bytes(out + err)
     totals = [line.split() for line in counts.read_text().splitlines()] if counts.exists() else []
     counts_passed = all(len(row) == 2 and all(value.isdecimal() for value in row)
                         and int(row[0]) == int(row[1]) for row in totals)
-    passed = code == 0 and not marker.exists() and counts_passed
+    failed = marker.exists() or run_marker.exists()
+    passed = code == 0 and not failed and counts_passed
     write_json(artifacts / "course-result.json", {
-        "exit": code, "failure_marker": marker.exists(), "counts": totals, "passed": passed})
+        "exit": code, "failure_marker": failed, "counts": totals, "passed": passed})
+    if run_id:
+        run_marker.unlink(missing_ok=True)
     return passed
 
 

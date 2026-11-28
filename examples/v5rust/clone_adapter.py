@@ -8,7 +8,7 @@ import resource
 import sys
 import uuid
 
-from clone_common import DRIVER_TOOL, REFERENCE, candidate_path, digest, run
+from clone_common import DRIVER_TOOL, REFERENCE, SETTINGS, candidate_path, digest, run
 
 
 def output_paths(tool, arguments):
@@ -147,7 +147,36 @@ def qualify_stack(tool, arguments, data, env, timeout, executable, initial, outp
     return proof
 
 
-def compare_invocation(tool, arguments, data, extra_env):
+def invocation_case(arguments, input_path, outputs, case_root, run_id=None):
+    if not case_root:
+        return None
+    tests = Path(case_root) / 'tests'
+    cases = set()
+    for value in (*arguments, input_path):
+        if not value:
+            continue
+        path = Path(os.path.abspath(value))
+        if not path.is_relative_to(tests):
+            continue
+        relative = path.relative_to(tests.parent).as_posix()
+        if Path(value) not in outputs:
+            source = re.fullmatch(r'(.+\.t)(?:\.\d+)?', relative)
+            if source:
+                cases.add(source[1])
+        if run_id:
+            # The course toolchain worker names generated objects and programs
+            # from the fixture stem and this run's result suffix.
+            stem, separator, _ = relative.partition(f'.my.{run_id}.')
+            if separator:
+                cases.add(stem + '.t')
+    return next(iter(cases)) if len(cases) == 1 else None
+
+
+def compare_invocation(tool, arguments, data, extra_env, input_path=None):
+    gcc_install_dir = SETTINGS.get("validation_gcc_install_dir")
+    if tool == DRIVER_TOOL and gcc_install_dir and not any(
+            arg.startswith("--gcc-install-dir=") for arg in arguments):
+        arguments = [f"--gcc-install-dir={gcc_install_dir}", *arguments]
     env = dict(os.environ)
     env.update(extra_env)
     env.pop("WRAPPED_BATCH_STDIN", None)
@@ -176,6 +205,10 @@ def compare_invocation(tool, arguments, data, extra_env):
               "stdout_sha256": digest(actual[1]), "stderr_sha256": digest(actual[2]),
               "outputs": {name: digest(value) if value is not None else None
                           for name, value in actual_files.items()}}
+    case = invocation_case(arguments, input_path, outputs, os.environ.get('V5RUST_CASE_ROOT'),
+                           os.environ.get('CPPGM_TEST_RUN_ID'))
+    if case is not None:
+        record['case'] = case
     record["oracle_outputs"] = {name: digest(value) if value is not None else None
                                 for name, value in expected_files.items()}
     record["statistics"] = {
@@ -212,7 +245,7 @@ def batch(tool, arguments):
         stdout, stderr, input_path, environment, *case_args = fields
         extra_env = dict(item.split("=", 1) for item in environment.split(";") if item)
         data = Path(input_path).read_bytes() if input_path != "-" else b""
-        code, out, err = compare_invocation(tool, [*arguments, *case_args], data, extra_env)
+        code, out, err = compare_invocation(tool, [*arguments, *case_args], data, extra_env, input_path)
         with open(stdout, "ab") as stream:
             stream.write(out)
             if stderr == stdout:
@@ -231,7 +264,13 @@ def main():
         arguments.remove("--batch-stdin")
         batch(tool, arguments)
         return 0
-    code, out, err = compare_invocation(tool, arguments, sys.stdin.buffer.read(), {})
+    input_path = None
+    if os.environ.get('V5RUST_CASE_ROOT'):
+        try:
+            input_path = os.readlink('/proc/self/fd/0')
+        except OSError:
+            pass
+    code, out, err = compare_invocation(tool, arguments, sys.stdin.buffer.read(), {}, input_path)
     sys.stdout.buffer.write(out)
     sys.stderr.buffer.write(err)
     return code if code >= 0 else 128 - code

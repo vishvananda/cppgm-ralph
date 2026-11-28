@@ -1,4 +1,5 @@
-Independently review the connected source group and close concrete translation gaps.
+Complete the PA33 parity audit against the pinned C++ compiler. Review connected
+source groups and close concrete translation gaps exposed by the final gate.
 
 {{briefState}}
 Inventory status: {{testStatusSummary}}
@@ -25,15 +26,17 @@ Build, lint and audit the group once at handoff; run focused exact comparisons
 while translating. Reuse probe infrastructure via python3 scripts/port_check.py
 probe RECIPE.json, or record -- COMMAND. Run memory/alias and allocation-failure
 probes for changed ownership, lifetime or cleanup behavior and concrete safety
-concerns; reuse evidence for unchanged mechanisms. Broad matrices and course
-sweeps belong at stable checkpoints/final closure. Keep all final gates exact.
+concerns; reuse evidence for unchanged mechanisms. Use focused checks to
+diagnose failures, then run the exact `fullParity` command below on the final tree.
 
 Fill current whole-source reviews and function correspondence, then mark only
 fully translated/reviewed source rows complete. Keep one ledger: batch, reviewed
-tip, mappings/adaptations, findings, evidence and next dependency. Commit and
-leave clean. Call update_goal with status complete and return after the bounded
-handoff; the compiler may remain incomplete. Ralph refreshes progress gates
-after return; their prior logs are not completion criteria. No goal reset or policy/state edit.
+tip, mappings/adaptations, findings, evidence and next dependency. Commit the
+fixes and leave the worktree clean. Keep the goal active until `fullParity`
+exits 0 on the committed tree, then call `update_goal` with status `complete`.
+Ralph independently reruns the required gates before advancing. If a host
+resource failure prevents validation, report the exact failure and leave the
+goal blocked. Preserve the configured checks and Ralph state.
 
 {{modelValidation}}
 
