@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -103,6 +104,7 @@ def install(work, assignments_revision, scaffold_revision):
     for path, text in files.items():
         if path.exists() and path.read_text() != text:
             raise ValueError(f"refusing to replace different configuration: {path}")
+    subprocess.run([sys.executable, ROOT / "scripts/rustgm-check.py", "setup-audit"], check=True)
     for path, text in files.items():
         if not path.exists():
             path.write_text(text)

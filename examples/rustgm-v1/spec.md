@@ -29,6 +29,12 @@ as the compiler grows.
 
 ## Compiler architecture and performance
 
+- Keep Rust source within the RustGM audit's code-line limits. Implementation
+  files default to 3,000, interface files to 2,400, and model files to 1,800.
+  Use `notes/rust-module-roles.json` to record interface and model roles by
+  path under `src/`. Functions, closures, and macro definitions have a
+  240-line limit, or 360 for dispatch with a match of at least eight arms.
+  Split large files and definitions along compiler responsibilities.
 - Put parsing, name resolution, inference, ownership, lowering, crate
   metadata, and target/library integration behind explicit boundaries as the
   assignments introduce them. Pass typed results forward and record semantic

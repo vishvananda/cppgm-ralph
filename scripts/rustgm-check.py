@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run pinned RustGM tests with Ralph-compatible stage and fixture counts."""
+"""Run pinned RustGM tests and student audits for Ralph."""
 
 import argparse
 import json
@@ -12,6 +12,10 @@ import sys
 
 CASE_LINE = re.compile(r"^(pa\d+/[^:]+): (PASS|FAIL)(?: \(| —|$)")
 CONSUMER_STAGES = {"pa32", "pa33", "pa35", "pa36"}
+RALPH_ROOT = Path(__file__).resolve().parents[1]
+AUDIT_VENV = RALPH_ROOT / ".ralph/rustgm-audit-venv"
+AUDIT_PYTHON = AUDIT_VENV / "bin/python"
+SIZE_AUDIT = RALPH_ROOT / "examples/v5rust/rust_audit.py"
 
 
 def run(command, env):
@@ -131,8 +135,21 @@ def audit(base):
     for name in protected:
         print(f"Protected course file changed: {name}")
     if not protected:
-        print(f"RustGM path audit passed ({len(changed)} student files compared with {base})")
-    return int(bool(protected))
+        print(f"RustGM path audit passed ({len(changed)} student files compared with {base})", flush=True)
+    if not AUDIT_PYTHON.is_file():
+        raise ValueError(f"size audit environment missing; run {sys.executable} {__file__} setup-audit")
+    size_status = subprocess.call([AUDIT_PYTHON, SIZE_AUDIT, "--student-sizes"])
+    return int(bool(protected) or size_status != 0)
+
+
+def setup_audit():
+    if not AUDIT_PYTHON.is_file():
+        subprocess.run([sys.executable, "-m", "venv", AUDIT_VENV], check=True)
+    subprocess.run(
+        [AUDIT_PYTHON, "-m", "pip", "install", "tree-sitter==0.25.2", "tree-sitter-rust==0.24.0"],
+        check=True,
+    )
+    return 0
 
 
 def main():
@@ -141,10 +158,13 @@ def main():
     for command in ("stage", "through"):
         subcommands.add_parser(command).add_argument("stage")
     subcommands.add_parser("audit").add_argument("base")
+    subcommands.add_parser("setup-audit")
     args = parser.parse_args()
     try:
         if args.command == "audit":
             return audit(args.base)
+        if args.command == "setup-audit":
+            return setup_audit()
         if not re.fullmatch(r"pa(?:[1-9]|[1-9][0-9])", args.stage):
             raise ValueError(f"invalid stage: {args.stage}")
         return test(args.stage, args.command == "through")

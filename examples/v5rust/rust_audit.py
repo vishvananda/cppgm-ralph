@@ -13,6 +13,7 @@ import tree_sitter_rust
 PARSER = Parser(Language(tree_sitter_rust.language()))
 FUNCTIONS = {"function_item", "closure_expression", "macro_definition"}
 COMMENTS = {"line_comment", "block_comment"}
+MODULE_LINE_CAPS = {"implementation": 3000, "interface": 2400, "model": 1800}
 PHASES = {"lex", "preprocess", "syntax", "types", "sema", "abi", "lower", "lowir", "opt", "native", "support"}
 ALLOWED_DEPENDENCIES = {
     "support": set(), "types": {"support", "lex"},
@@ -56,6 +57,68 @@ def nesting(node, depth=0):
     return max([next_depth, *(nesting(child, next_depth) for child in node.children)])
 
 
+def module_size_findings(rows, role):
+    errors = []
+    if role not in MODULE_LINE_CAPS:
+        errors.append(f"unrecognized module role: {role}")
+        role = "implementation"
+    cap = MODULE_LINE_CAPS[role]
+    if len(rows) > cap:
+        errors.append(f"{len(rows)} code lines exceeds {role} cap {cap}")
+    return errors
+
+
+def definition_size_finding(node, rows):
+    length = sum(node.start_point.row <= row <= node.end_point.row for row in rows)
+    if length <= 240:
+        return None
+    dispatch = any(child.type == "match_block" and
+                   sum(arm.type == "match_arm" for arm in child.named_children) >= 8
+                   for child in walk(node))
+    cap = 360 if dispatch else 240
+    if length > cap:
+        return f"line {node.start_point.row + 1}: function/closure has {length} code lines (limit {cap})"
+    return None
+
+
+def parse_student_source(data):
+    # Blank only the modifier on edition 2024 foreign blocks, preserving row offsets.
+    data = re.sub(rb'\bunsafe(\s+extern\s+"[^"\n]*"\s*\{)', rb"      \1", data)
+    tree = PARSER.parse(data).root_node
+    if not tree.has_error:
+        return tree
+    # The pinned grammar can mistake a variable named raw for a raw borrow.
+    repaired = bytearray(data)
+    for node in walk(tree):
+        if node.is_error and data[node.start_byte:node.end_byte] in (b"raw", b"&raw"):
+            repaired[node.end_byte - 3:node.end_byte] = b"r_a"
+    return PARSER.parse(repaired).root_node if repaired != data else tree
+
+
+def audit_student_sizes(root):
+    role_path = root / "notes/rust-module-roles.json"
+    roles = json.loads(role_path.read_text()) if role_path.is_file() else {}
+    files = sorted(path for path in (root / "src").rglob("*.rs") if path.is_file())
+    errors = []
+    for path in files:
+        relative = path.relative_to(root).as_posix()
+        tree = parse_student_source(path.read_bytes())
+        rows = code_rows(tree)
+        findings = module_size_findings(rows, roles.get(relative, "implementation"))
+        if tree.has_error:
+            findings.append("Rust syntax could not be audited")
+        for node in walk(tree):
+            if node.type in FUNCTIONS:
+                finding = definition_size_finding(node, rows)
+                if finding:
+                    findings.append(finding)
+        errors.extend(f"{relative}: {finding}" for finding in findings)
+    for error in errors:
+        print(error)
+    print(f"RustGM source size audit: {len(files)} files; {len(errors)} findings")
+    return not errors
+
+
 def inspect_file(path, root, roles):
     data = path.read_bytes()
     tree = PARSER.parse(data).root_node
@@ -64,13 +127,7 @@ def inspect_file(path, root, roles):
     if tree.has_error:
         errors.append("Rust syntax could not be audited")
     rows = code_rows(tree)
-    role = roles.get(relative, "implementation")
-    caps = {"implementation": 3000, "interface": 2400, "model": 1800}
-    if role not in caps:
-        errors.append(f"unrecognized module role: {role}")
-        role = "implementation"
-    if len(rows) > caps[role]:
-        errors.append(f"{len(rows)} code lines exceeds {role} cap {caps[role]}")
+    errors.extend(module_size_findings(rows, roles.get(relative, "implementation")))
     if re.search(r"(?:part|chunk|split)[_-]?\d", path.stem):
         errors.append("mechanical implementation fragment filename")
     if not re.fullmatch(r"[a-z][a-z0-9_]*", path.stem):
@@ -94,12 +151,9 @@ def inspect_file(path, root, roles):
                 and re.match(r"\s*unsafe\b", content)):
             errors.append(f"line {node.start_point.row + 1}: unsafe/FFI implementation is prohibited")
         if node.type in FUNCTIONS:
-            length = sum(node.start_point.row <= row <= node.end_point.row for row in rows)
-            dispatch = any(child.type == "match_block" and
-                           sum(arm.type == "match_arm" for arm in child.named_children) >= 8
-                           for child in walk(node))
-            if length > (360 if dispatch else 240):
-                errors.append(f"line {node.start_point.row + 1}: function/closure has {length} code lines")
+            finding = definition_size_finding(node, rows)
+            if finding:
+                errors.append(finding)
             depth = max(0, nesting(node) - 1)
             if depth > 6:
                 severity = "hard limit 8 exceeded" if depth > 8 else "warning threshold 6 exceeded"
@@ -179,4 +233,7 @@ def audit(root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, default=Path.cwd())
-    sys.exit(0 if audit(parser.parse_args().root.resolve()) else 1)
+    parser.add_argument("--student-sizes", action="store_true", help="check size limits under src/")
+    args = parser.parse_args()
+    check = audit_student_sizes if args.student_sizes else audit
+    sys.exit(0 if check(args.root.resolve()) else 1)

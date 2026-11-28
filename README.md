@@ -489,7 +489,12 @@ the unchanged course suites into counted stage reports. PA37 is one
 integrated acceptance gate that requires the full self-hosting driver.
 Implementation, every-third-checkpoint review, and final audit follow the
 same flow as V9 Sol. The protected-path audit allows student source, Cargo
-metadata, stage notes, and personal fixtures.
+metadata, stage notes, and personal fixtures. The same required check
+applies the [RustGM source size limits](examples/rustgm-v1/spec.md) to
+`src/` in every phase using the syntax-aware Rust audit shared with V5 Rust.
+The setup script installs the pinned audit dependencies in a local virtual
+environment. For an existing checkout, prepare that environment with
+`python3 scripts/rustgm-check.py setup-audit` from the Ralph repository.
 
 Use `assignmentLayout: "rustgm"` for the 37-stage RustGM view. Its
 comparison milestones are independent of CPPGM. A full static export with
