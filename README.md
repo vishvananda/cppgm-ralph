@@ -485,12 +485,14 @@ work directory and separate 200 GiB mounts under `private/rustgm-<name>`.
 From each checkout, run `make setup-backend`, `make setup-rust-src`, and
 `make test-upstream` to prepare and verify the locked course inputs. The
 Ralph adapter builds the student compiler once for each check and converts
-the unchanged course suites into counted stage reports. PA37 is one
+the course suites into counted stage reports. PA37 is one
 integrated acceptance gate that requires the full self-hosting driver.
 Implementation, every-third-checkpoint review, and final audit follow the
 same flow as V9 Sol. The protected-path audit allows student source, Cargo
-metadata, stage notes, and personal fixtures. The same required check
-applies the [RustGM source size limits](examples/rustgm-v1/spec.md) to
+metadata, stage notes, personal fixtures, and edits to existing reference
+sidecars. The specification requires a reduction, applicable rule, pinned
+assignment revision, and passing validation for each correction. The same
+required check applies the [RustGM source size limits](examples/rustgm-v1/spec.md) to
 `src/` in every phase using the syntax-aware Rust audit shared with V5 Rust.
 The setup script installs the pinned audit dependencies in a local virtual
 environment. For an existing checkout, prepare that environment with

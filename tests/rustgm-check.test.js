@@ -45,3 +45,37 @@ test("RustGM PA37 acceptance requires byte-identity and final success evidence",
   assert.equal(complete.status, 0, complete.stderr);
   assert.match(complete.stdout, /ALL TESTS PASSED SUCCESSFULLY! \(1\/1\)/);
 });
+
+test("RustGM allows content corrections to pinned reference sidecars", t => {
+  const workdir = fs.mkdtempSync(path.join(os.tmpdir(), "ralph-rustgm-references-"));
+  t.after(() => fs.rmSync(workdir, { recursive: true, force: true }));
+  const git = (...args) => {
+    const result = spawnSync("git", args, { cwd: workdir, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  const sidecars = ["kept.rs.ref", "kept.rs.ref.stderr", "kept.rs.ref.exit_status"];
+  const other = ["deleted.rs.ref", "linked.rs.ref", "mode.rs.ref", "case.rs", "manifest.json"];
+  const folder = path.join(workdir, "pa13", "tests");
+  const write = (name, value) => fs.writeFileSync(path.join(folder, name), value);
+  fs.mkdirSync(folder, { recursive: true });
+  git("init", "-q");
+  for (const name of [...sidecars, ...other]) write(name, "original\n");
+  git("add", ".");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "Pin course files");
+  for (const name of [...sidecars, "case.rs", "manifest.json", "new.rs.ref"]) write(name, "changed\n");
+  fs.unlinkSync(path.join(folder, "deleted.rs.ref"));
+  fs.unlinkSync(path.join(folder, "linked.rs.ref"));
+  fs.symlinkSync("kept.rs.ref", path.join(folder, "linked.rs.ref"));
+  fs.chmodSync(path.join(folder, "mode.rs.ref"), 0o755);
+
+  const script = [
+    "import json, runpy, sys",
+    "adapter = runpy.run_path(sys.argv[1])",
+    'references = adapter["editable_references"]("HEAD", sys.argv[2:])',
+    "print(json.dumps(sorted(references)))",
+  ].join("\n");
+  const names = [...sidecars, ...other, "new.rs.ref"].map(name => `pa13/tests/${name}`);
+  const result = spawnSync("python3", ["-c", script, adapter, ...names], { cwd: workdir, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), sidecars.map(name => `pa13/tests/${name}`).sort());
+});

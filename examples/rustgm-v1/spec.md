@@ -14,10 +14,13 @@ as the compiler grows.
 
 ## Course contracts
 
-- Preserve the assignment folders, fixture inputs, manifests, reference
-  sidecars, testing and bootstrap scripts, toolchain, and backend pins. Record
-  a suspected course defect with a reduced reproducer and the relevant language
-  or LowIR rule for review. Keep additional tests in `student.tests/`.
+- Preserve the assignment folders, fixture inputs, manifests, testing and
+  bootstrap scripts, toolchain, and backend pins. Correct an existing reference
+  sidecar when independent evidence establishes a course defect. Record the
+  affected sidecar, reduced reproducer, applicable Rust or LowIR rule, and
+  pinned assignment export revision in the stage notes. Rerun the affected
+  suite with the correction and retain the result. Keep additional tests in
+  `student.tests/`.
 - Implement the language behavior generically in the student compiler. Use
   Rust and Cargo to build the compiler, the locked CPPGM backend for the
   published LowIR handoff, and system tools where the assignment authorizes

@@ -7,6 +7,7 @@ whether the new behavior is owned by the right compiler layer. Trace reopened
 or missed interactions, verify the work applies beyond the exact fixtures, and
 fix defects in the checkpoint's implemented scope. Record the reviewed commit,
 decisions, validation and remaining capability groups in the stage notes.
+Verify the evidence for any reference correction against the pinned export.
 
 {{modelValidation}}
 

@@ -8,6 +8,7 @@ features, retained data, repeated work and deterministic outputs. Fix known
 defects in scope and refresh only evidence affected by those fixes. On PA37
 inspect the stage-1 ladder, byte comparison and negative controls from the
 full acceptance run.
+Verify the evidence for any reference correction against the pinned export.
 
 {{modelValidation}}
 

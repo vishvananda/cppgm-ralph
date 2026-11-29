@@ -8,6 +8,7 @@ organize failures by semantic owner. Record the stage base before editing.
 Implement related behavior as a coherent group, maintain the prior
 assignments, and update the stage notes with measured evidence and the next
 blocker. Extend the work while the same analysis supports more fixes.
+Follow the specification's evidence requirements for any reference correction.
 
 Use the configured checks below for handoff. Before running the bootstrap
 stages, follow the pinned backend and Rust source setup in the course README.

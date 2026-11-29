@@ -11,6 +11,7 @@ import sys
 
 
 CASE_LINE = re.compile(r"^(pa\d+/[^:]+): (PASS|FAIL)(?: \(| —|$)")
+REFERENCE_SIDECAR = re.compile(r"pa[1-9]\d*/tests/.+\.ref(?:\.(?:stderr|exit_status))?")
 CONSUMER_STAGES = {"pa32", "pa33", "pa35", "pa36"}
 RALPH_ROOT = Path(__file__).resolve().parents[1]
 AUDIT_VENV = RALPH_ROOT / ".ralph/rustgm-audit-venv"
@@ -125,17 +126,37 @@ def test(stage, through):
     return 0
 
 
+def editable_references(base, changed):
+    candidates = sorted(name for name in changed if REFERENCE_SIDECAR.fullmatch(name))
+    if not candidates:
+        return set()
+    pinned = subprocess.check_output(["git", "--literal-pathspecs", "ls-tree", "-r", "-z", base, "--", *candidates])
+    editable = set()
+    for entry in pinned.split(b"\0"):
+        if not entry:
+            continue
+        metadata, name = entry.split(b"\t", 1)
+        mode, kind, _ = metadata.split()
+        path = Path(os.fsdecode(name))
+        if (kind == b"blob" and mode in (b"100644", b"100755") and not path.is_symlink() and path.is_file()
+                and bool(path.stat().st_mode & 0o111) == (mode == b"100755")):
+            editable.add(path.as_posix())
+    return editable
+
+
 def audit(base):
     tracked = subprocess.check_output(["git", "diff", "--name-only", "-z", "--no-renames", base, "--"])
     untracked = subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard", "-z"])
     allowed = {"Cargo.toml", "Cargo.lock"}
     directories = ("src/", "notes/", "student.tests/")
     changed = set(os.fsdecode(name) for name in (tracked + untracked).split(b"\0") if name)
-    protected = sorted(name for name in changed if name not in allowed and not name.startswith(directories))
+    references = editable_references(base, changed)
+    protected = sorted(name for name in changed - references if name not in allowed and not name.startswith(directories))
     for name in protected:
         print(f"Protected course file changed: {name}")
     if not protected:
-        print(f"RustGM path audit passed ({len(changed)} student files compared with {base})", flush=True)
+        detail = f", including {len(references)} existing reference sidecars" if references else ""
+        print(f"RustGM path audit passed ({len(changed)} files compared with {base}{detail})", flush=True)
     if not AUDIT_PYTHON.is_file():
         raise ValueError(f"size audit environment missing; run {sys.executable} {__file__} setup-audit")
     size_status = subprocess.call([AUDIT_PYTHON, SIZE_AUDIT, "--student-sizes"])
