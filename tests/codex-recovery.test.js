@@ -93,7 +93,7 @@ const scenario = ${JSON.stringify(scenario)};
       name:"recovery", provider:"codex", model:"gpt-6-astra", reasoningEffort:"high",
       workdir, useExistingWorkdir:true, stateBaseDir, codexPath:provider,
       loopGoalsEnabled:false, freshThreadPerTurn:false, eventLogScope:"run", maxTurns:2,
-      compilerRecoveryOnSafetyStop:scenario==="compiler-recovery",
+      ...(scenario === "safety" ? { recoverOnSafetyStop: false } : {}),
       initialStage:"pa1", resourceLimits:false, sessionIsolation:false,
       checks:{verify:{command:"echo '===== ALL TESTS PASSED SUCCESSFULLY! (1/1) ====='",required:true}},
       phases:[{name:"audit",runWhenChecksPass:true,checks:["verify"]}],
@@ -114,28 +114,36 @@ const scenario = ${JSON.stringify(scenario)};
     assert.equal(failed.length, scenario==='exhausted' ? 3 : scenario==='reconnect-success' ? 0 : 1);
     const state = JSON.parse(await fs.readFile(path.join(stateDir,"state.json"),"utf8"));
     if (scenario === "safety") {
-      assert.match(run.stderr, /Codex safety policy stopped turn 1/);
-      assert.equal(state.activeTurn.errorKind, "codex_safety_stop");
-      assert.equal(failed[0].event.error.kind, "codex_safety_stop");
+      assert.match(run.stderr, /Codex safety stop ended turn 1/);
+      assert.equal(state.activeTurn.errorKind, "safety_stop");
+      assert.equal(failed[0].event.error.kind, "safety_stop");
     }
     if (scenario === "compiler-recovery") {
-      assert.equal(failed[0].event.error.kind, "codex_safety_stop");
-      assert.doesNotMatch(invocations[0].prompt, /original compiler assignment/);
-      assert.doesNotMatch(invocations[1].prompt, /request timed out/);
-      assert.match(invocations[1].prompt, /Work only within the original compiler assignment/);
+      assert.equal(failed[0].event.error.kind, "safety_stop");
+      assert.equal(failed[0].turnNumber, 1);
+      assert.doesNotMatch(invocations[0].prompt, /original compiler assignment|cybersecurity/);
+      assert.doesNotMatch(invocations[1].prompt, /request timed out|cybersecurity|safety stop/);
       assert.ok(!invocations[1].args.includes("resume"));
       assert.notEqual(state.threadId, failed[0].threadId);
+      assert.deepEqual(events.filter(event => event.eventType === "ralph.prompt").map(event => event.turnNumber), [1, 2]);
+      assert.equal(events.filter(event => event.event?.reason === "safety_stop_recovery").length, 1);
     }
     if (failure) {
       assert.equal(state.activeTurn.status,"failed");
       assert.ok(Date.parse(state.activeTurn.endedAt)>=Date.parse(state.activeTurn.startedAt));
       assert.equal(state.turnsCompleted,0);
       assert.equal(state.activePhase,"audit","failed attempts keep their resumable phase");
+    } else if (scenario === "compiler-recovery") {
+      assert.equal(state.turnsCompleted,2,"safety stop advances to a fresh turn");
+      assert.equal(state.activePhase,null);
+      assert.ok(events.some(event=>event.eventType==='turn.completed'));
     } else {
       assert.equal(state.turnsCompleted,1,"retry does not consume an extra Ralph turn");
       assert.equal(state.activePhase,null);
       assert.ok(events.some(event=>event.eventType==='turn.completed'));
     }
-    assert.ok(events.filter(event=>['ralph.prompt','ralph.turn-failed'].includes(event.eventType)).every(event=>event.turnNumber===1));
+    if (scenario !== "compiler-recovery") {
+      assert.ok(events.filter(event=>['ralph.prompt','ralph.turn-failed'].includes(event.eventType)).every(event=>event.turnNumber===1));
+    }
   });
 }

@@ -104,8 +104,10 @@ export async function runCodexGoalHost({
       if (completed?.id === params.turn.id) return;
       if (params.turn.status !== "completed") {
         const error = new Error(params.turn.error?.message ?? `Codex turn ${params.turn.status}.`);
-        error.codexErrorInfo = params.turn.error?.codexErrorInfo;
-        if (params.turn.error?.codexErrorInfo === "usageLimitExceeded") {
+        error.codexErrorInfo = params.turn.error?.codexErrorInfo ?? params.turn.error?.codex_error_info;
+        const additionalDetails = params.turn.error?.additionalDetails ?? params.turn.error?.additional_details;
+        if (additionalDetails != null) error.additionalDetails = additionalDetails;
+        if (error.codexErrorInfo === "usageLimitExceeded") {
           error.codexUsageLimit = true;
           error.codexErrorInfo = "usage_limit_exceeded";
         }
@@ -118,8 +120,10 @@ export async function runCodexGoalHost({
       schedule();
     } else if (method === "error" && !params.willRetry) {
       const error = new Error(params.error?.message ?? "Codex app-server reported an error.");
-      error.codexErrorInfo = params.error?.codexErrorInfo;
-      if (params.error?.codexErrorInfo === "usageLimitExceeded") {
+      error.codexErrorInfo = params.error?.codexErrorInfo ?? params.error?.codex_error_info;
+      const additionalDetails = params.error?.additionalDetails ?? params.error?.additional_details;
+      if (additionalDetails != null) error.additionalDetails = additionalDetails;
+      if (error.codexErrorInfo === "usageLimitExceeded") {
         error.codexUsageLimit = true;
         error.codexErrorInfo = "usage_limit_exceeded";
       }

@@ -231,11 +231,21 @@ export class AgyEventConverter {
   }
 
   finish(failure = null) {
-    let error = failure ?? this.error;
-    if (!error && this.result?.status !== "SUCCESS") {
-      const detail = this.result?.error?.message ?? this.result?.error ?? this.result?.status;
-      error = detail ? `agy: ${asText(detail)}` :
-        this.result ? "agy returned a result without a status" : "agy returned no result";
+    const resultFailed = Boolean(this.result && this.result.status !== "SUCCESS");
+    const resultDetail = resultFailed
+      ? (this.result.error?.message ?? this.result.error ?? this.result.status)
+      : null;
+    const resultError = resultFailed
+      ? (resultDetail ? `agy: ${asText(resultDetail)}` : "agy returned a result without a status")
+      : null;
+    const resultDetailText = resultDetail != null ? asText(resultDetail) : "";
+    let error = resultError
+      ? (failure && resultDetailText && !failure.includes(resultDetailText) && !resultDetailText.includes(failure)
+        ? `${resultError} (${failure})`
+        : resultError)
+      : (failure ?? this.error);
+    if (!error && !this.result) {
+      error = "agy returned no result";
     }
     if (!error && this.requireGoalCompletion && !goalCompletionMarker.test(this.result.response ?? "")) {
       error = "agy finished the turn without reporting native goal completion";
@@ -264,8 +274,20 @@ export class AgyEventConverter {
       }
     }
     const usage = pricing.attributeUsage(total, this.model);
+    const errorCode = this.result?.error?.code ?? this.result?.error?.reason ??
+      (this.result?.status && !["SUCCESS", "ERROR", "FAILED"].includes(this.result.status) ? this.result.status : null);
+    const stopReason = this.result?.finish_reason ?? this.result?.finishReason ??
+      this.result?.stop_reason ?? this.result?.stopReason ?? null;
     events.push(error
-      ? { type: "turn.failed", error: { message: error }, usage }
+      ? {
+          type: "turn.failed",
+          error: {
+            message: error,
+            ...(errorCode ? { code: errorCode } : {}),
+            ...(stopReason ? { stopReason } : {}),
+          },
+          usage,
+        }
       : { type: "turn.completed", usage });
     return events;
   }

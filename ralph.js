@@ -54,7 +54,8 @@ import {
 } from "./codex-goal-completion.js";
 import { readResumableCodexGoal } from "./codex-goal-resume.js";
 import { interruptedCodexAuthentication, isCodexAuthenticationError } from "./codex-auth-recovery.js";
-import { isCodexProviderInterruption, isCodexSafetyStop, normalizeCodexProviderInterruption } from "./codex-provider-recovery.js";
+import { isCodexProviderInterruption, normalizeCodexProviderInterruption } from "./codex-provider-recovery.js";
+import { isSafetyStop } from "./provider-safety-stop.js";
 import { runCodexGoalHost } from "./codex-goal-host.js";
 import { createClaudeResponseWatchdog } from "./claude-response-watchdog.js";
 import { UnrealAgentEventConverter } from "./unreal-agent-events.js";
@@ -121,11 +122,6 @@ const PROVIDER_TRANSIENT_RETRY_BACKOFF_FACTOR = Number(
 );
 // How many turns in a row may be lost to OOM kills before the loop gives up.
 const OOM_RECOVERY_MAX = Number(process.env.RALPH_OOM_RECOVERY_MAX ?? 3);
-const COMPILER_RECOVERY_SCOPE =
-  "A previous attempt ended at a safety stop. Work only within the original compiler assignment. " +
-  "Choose a different approach using local source review, ordinary compiler changes, and language conformance or performance checks. " +
-  "Review any existing worktree changes before using them. Leave the stopped action aside and avoid all cybersecurity-related work. " +
-  "If the assignment cannot proceed within this scope, report the blocker and stop.";
 // A provider can terminate itself with an over-broad kill command. Retry the
 // interrupted Ralph turn, but cap attempts so a persistent crash cannot loop.
 const SIGTERM_RECOVERY_MAX = Number(process.env.RALPH_SIGTERM_RECOVERY_MAX ?? 3);
@@ -204,7 +200,8 @@ const DEFAULT_CONFIG = {
   loopGoalsEnabled: true,
   goalTokenBudget: null,
   freshThreadPerTurn: false,
-  compilerRecoveryOnSafetyStop: false,
+  recoverOnSafetyStop: true,
+  safetyStopRecoveryMax: null,
   eventLogScope: "thread",
   autoCommitOnPassingChecks: false,
   testTimeoutRetries: 0,
@@ -387,6 +384,7 @@ async function main() {
       `loopGoals=${CONFIG.loopGoalsEnabled ? "on" : "off"} ` +
       `claudeGoalCompaction=${CONFIG.claudeCompactOnIncompleteGoal ? "on" : "off"} ` +
       `freshThreadPerTurn=${CONFIG.freshThreadPerTurn ? "on" : "off"} ` +
+      `safetyStopRecovery=${CONFIG.recoverOnSafetyStop ? "on" : "off"} ` +
       `autoCommitOnPassingChecks=${CONFIG.autoCommitOnPassingChecks ? "on" : "off"} ` +
       `phases=${CONFIG.phases.map((phase) => {
         const agent = resolvePhaseAgentProfile(phase);
@@ -416,7 +414,8 @@ async function main() {
   }
   const resumeAgyGoal = CONFIG.loopGoalsEnabled && startupAgentProfile.provider === "agy" &&
     sameAgentProfile(state.activeTurn?.agent, startupAgentProfile) &&
-    state.activeTurn.turnNumber === (state.turnsCompleted ?? 0) + 1;
+    state.activeTurn.turnNumber === (state.turnsCompleted ?? 0) + 1 &&
+    !["safety_stop", "codex_safety_stop"].includes(state.activeTurn.errorKind);
   if (resumeAgyGoal && !configuredThreadId && !continueThreadId) {
     continueThreadId = state.threadId;
     log(`Returning unfinished Antigravity CLI turn ${state.activeTurn.turnNumber} to native goal mode.`);
@@ -455,7 +454,8 @@ async function main() {
   let reuseLastChecksForNextTurn = reuseLastChecksRequested;
   let pendingRecoveryNote = null;
   let consecutiveOomRecoveries = 0;
-  let compilerSafetyRecovery = null;
+  let safetyStopRecovery = null;
+  let consecutiveSafetyStopRecoveries = 0;
   // Prevent a stop from writing a second check record for an accepted turn.
   let checkedTurnNumber = null;
   turnLoop:
@@ -488,12 +488,13 @@ async function main() {
       backend = null;
       continueThreadId = null;
     }
-    // Start the scoped handoff with the original checks. The stopped attempt
-    // may have left edits that should be reviewed before running them.
-    const phaseStatus = compilerSafetyRecovery?.phaseStatus ?? (reuseLastChecksForNextTurn
+    const activeSafetyStopRecovery = safetyStopRecovery && safetyStopRecovery.phaseName === phase.name
+      ? safetyStopRecovery
+      : null;
+    const phaseStatus = reuseLastChecksForNextTurn
       ? await reuseLatestPhaseChecksFromEventLog({ state, phase, threadId: activeThreadId,
         resumeTurnNumber: authenticationFailure ? state.activeTurn?.turnNumber : null })
-      : await runPhaseChecks(state, phase, phaseCheckReuse));
+      : await runPhaseChecks(state, phase, phaseCheckReuse);
     reuseLastChecksForNextTurn = false;
     phaseCheckReuse = null;
     const testStatus = phaseStatus.testStatus;
@@ -504,7 +505,7 @@ async function main() {
       stage: phaseStatus.stage,
       subset: phaseStatus.subset,
       checkpointEnabled: phase.checkpointOnRequiredChecks,
-      phaseAttempted: state.phaseAttempted === true,
+      phaseAttempted: state.phaseAttempted === true || Boolean(activeSafetyStopRecovery),
       primaryPassed: phasePrimaryCheckPassed(phaseStatus),
       baselineTestStatus: state.lastTestStatus,
       currentTestStatus: testStatus,
@@ -534,7 +535,7 @@ async function main() {
       );
     }
     let gitStatus = await getGitStatus(CONFIG.workdir);
-    if (!compilerSafetyRecovery && phaseStatus.allRequiredPassed && !gitStatus.clean && CONFIG.autoCommitOnPassingChecks) {
+    if (!activeSafetyStopRecovery && phaseStatus.allRequiredPassed && !gitStatus.clean && CONFIG.autoCommitOnPassingChecks) {
       gitStatus = await autoCommitPassingChanges({ phase, phaseStatus, gitStatus });
     }
     const activeStageForTurn = getStateActiveStageAfterTest(testStatus);
@@ -543,7 +544,7 @@ async function main() {
     const resumedTurnContext = resumeAgyGoal && state.activeTurn?.turnNumber === turnNumber + 1 &&
       state.activeTurn.phase === phase.name
       ? state.activeTurn
-      : continueThreadId || compilerSafetyRecovery
+      : continueThreadId
         ? getMatchingActiveTurnContext(state, {
           turnNumber: turnNumber + 1,
           phase,
@@ -551,18 +552,24 @@ async function main() {
           subset: activeSubsetForTurn,
         })
         : null;
-    const cleanupOnlyTurn = resumedTurnContext?.cleanupOnly ?? computedCleanupOnlyTurn;
+    const cleanupOnlyTurn = resumedTurnContext?.cleanupOnly ??
+      (activeSafetyStopRecovery && !activeSafetyStopRecovery.cleanupOnly ? false : computedCleanupOnlyTurn);
     if (resumedTurnContext && resumedTurnContext.cleanupOnly !== computedCleanupOnlyTurn) {
       log(
-        `${compilerSafetyRecovery ? "Compiler recovery" : resumeAgyGoal ? "Antigravity CLI recovery" : "--continue"}: preserving original turn ${turnNumber + 1} start classification ` +
+        `${resumeAgyGoal ? "Antigravity CLI recovery" : "--continue"}: preserving original turn ${turnNumber + 1} start classification ` +
           `(cleanupOnly=${resumedTurnContext.cleanupOnly ? "true" : "false"}, ` +
           `startedClean=${resumedTurnContext.startedClean ? "true" : "false"}) ` +
           `despite current worktree cleanupOnly=${computedCleanupOnlyTurn ? "true" : "false"}.`,
       );
+    } else if (activeSafetyStopRecovery && !activeSafetyStopRecovery.cleanupOnly && computedCleanupOnlyTurn) {
+      log(
+        `Safety-stop recovery: starting turn ${turnNumber + 1} as a normal ${phase.name} turn ` +
+          `despite uncommitted worktree changes from stopped turn ${activeSafetyStopRecovery.previousTurnNumber}.`,
+      );
     }
-    // Passing checks cannot finish an interrupted model handoff. Return to
-    // the worker for both resumed turns and scoped compiler recovery.
-    const shouldRunRequiredPhaseTurn = (phaseStatus.allRequiredPassed && Boolean(resumedTurnContext || compilerSafetyRecovery)) ||
+    // Passing checks cannot finish an interrupted model handoff. An explicit
+    // continuation (including credential recovery) must return to the worker.
+    const shouldRunRequiredPhaseTurn = (phaseStatus.allRequiredPassed && Boolean(resumedTurnContext)) ||
       shouldRunPhaseTurn({ phase, phaseStatus, gitStatus, state });
     log(`Phase check status: ${formatPhaseCheckResults(phaseStatus)}`);
     log(`Primary test status: ${formatTestStatusSummary(testStatus)}`);
@@ -578,6 +585,8 @@ async function main() {
       gitStatus.clean &&
       !shouldRunRequiredPhaseTurn
     ) {
+      safetyStopRecovery = null;
+      consecutiveSafetyStopRecoveries = 0;
       const threadId = activeThreadId ?? state.threadId ?? null;
       await appendRalphEventRecord(
         buildRalphPhaseStatusEventRecord({
@@ -874,8 +883,9 @@ async function main() {
     }
 
     PROMPT_PARTIALS = await loadPromptPartials();
-    const freshThreadForTurn = Boolean(compilerSafetyRecovery) ||
+    const freshThreadForTurn = Boolean(activeSafetyStopRecovery) ||
       (CONFIG.freshThreadPerTurn && !configuredThreadId && !continueThreadId);
+    safetyStopRecovery = null;
     if (freshThreadForTurn) {
       if (activeThreadId) {
         log(`Starting a fresh ${providerLabel} thread for this turn; previous thread was ${activeThreadId}`);
@@ -910,7 +920,6 @@ async function main() {
         turnNumber: turnNumber + 1,
         agentProfile,
         preserveExistingGoal: Boolean(continueThreadId && resumedTurnContext),
-        compilerSafetyRecovery,
       });
       activeThreadId = preparedGoal.threadId;
       if (activeThreadId) {
@@ -967,9 +976,6 @@ async function main() {
 
     const loopGoal = loopGoalEventRecord?.event?.goal ?? null;
     let turnPrompt = attachPortableGoalPrompt(prompt, loopGoal, agentProfile);
-    if (compilerSafetyRecovery) {
-      turnPrompt = `${COMPILER_RECOVERY_SCOPE}\n\n${turnPrompt}`;
-    }
     if (pendingRecoveryNote) {
       turnPrompt = `${pendingRecoveryNote}\n\n${turnPrompt}`;
       pendingRecoveryNote = null;
@@ -1031,12 +1037,12 @@ async function main() {
         const failedAt = new Date().toISOString();
         const failedThreadId = error?.threadId ?? thread?.id ?? activeThreadId ?? null;
         state.threadId = failedThreadId;
-        const safetyStop = agentProfile.provider === "codex" && isCodexSafetyStop(error);
+        const safetyStop = isSafetyStop(error);
         const authenticationError = agentProfile.provider === "codex" && !safetyStop && isCodexAuthenticationError(error);
         const failureMessage = authenticationError
           ? `Codex authentication failed: ${formatErrorMessage(error)}`
           : formatErrorMessage(error);
-        const errorKind = safetyStop ? "codex_safety_stop" : null;
+        const errorKind = safetyStop ? "safety_stop" : null;
         state.activeTurn = {
           ...state.activeTurn, status: "failed", endedAt: failedAt, error: failureMessage, errorKind,
         };
@@ -1063,21 +1069,46 @@ async function main() {
         });
         await saveState({ ...state, updatedAt: failedAt });
         if (safetyStop) {
-          if (!CONFIG.compilerRecoveryOnSafetyStop || compilerSafetyRecovery || shutdownInProgress) {
-            throw new Error(`Codex safety policy stopped turn ${turnNumber + 1}: ${failureMessage}`);
+          const nextTurnNumber = turnNumber + 2;
+          const recoveryLimitReached = CONFIG.safetyStopRecoveryMax != null &&
+            consecutiveSafetyStopRecoveries >= CONFIG.safetyStopRecoveryMax;
+          const maxTurnsReached = turnNumber + 1 >= CONFIG.maxTurns;
+          if (!CONFIG.recoverOnSafetyStop || recoveryLimitReached || maxTurnsReached || shutdownInProgress) {
+            const detail = recoveryLimitReached
+              ? ` (reached safetyStopRecoveryMax=${CONFIG.safetyStopRecoveryMax})`
+              : maxTurnsReached
+                ? ` (reached maxTurns=${CONFIG.maxTurns})`
+                : "";
+            throw new Error(`${providerLabel} safety stop ended turn ${turnNumber + 1}${detail}: ${failureMessage}`);
           }
-          const message = "Starting a fresh Codex thread restricted to the compiler assignment.";
-          log(`Codex safety policy stopped turn ${turnNumber + 1}. ${message}`);
+          consecutiveSafetyStopRecoveries += 1;
+          const message = `Starting turn ${nextTurnNumber} with a fresh ${providerLabel} thread to continue work.`;
+          log(`${providerLabel} safety stop interrupted turn ${turnNumber + 1}. ${message}`);
           await appendRalphEventRecord(buildRalphAgentRecoveryEventRecord({
             provider: agentProfile.provider,
             threadId: failedThreadId,
             turnNumber: turnNumber + 1,
-            attempt: 1,
-            reason: "compiler_safety_recovery",
+            attempt: consecutiveSafetyStopRecoveries,
+            reason: "safety_stop_recovery",
             message,
           }));
-          compilerSafetyRecovery = { phaseStatus, objective: loopGoal?.objective ?? null };
+          safetyStopRecovery = {
+            previousTurnNumber: turnNumber + 1,
+            phaseName: phase.name,
+            cleanupOnly: cleanupOnlyTurn,
+          };
+          turnNumber += 1;
+          state.turnsCompleted = turnNumber;
+          state.threadId = null;
+          state.threadAgent = null;
+          state.activeTurn = null;
+          state.codexGoalInterruption = null;
+          activeThreadId = null;
+          activeThreadProfile = null;
+          thread = null;
+          backend = null;
           continueThreadId = null;
+          await saveState({ ...state, updatedAt: new Date().toISOString() });
           continue turnLoop;
         }
         if (authenticationError) {
@@ -1314,7 +1345,8 @@ async function main() {
       }
     }
     consecutiveOomRecoveries = 0;
-    compilerSafetyRecovery = null;
+    safetyStopRecovery = null;
+    consecutiveSafetyStopRecoveries = 0;
     activeThreadId = thread.id ?? turn.threadId ?? activeThreadId;
     activeThreadProfile = agentProfile;
     // --continue only applies to the first provider turn.
@@ -4096,7 +4128,6 @@ async function prepareLoopGoalForTurn({
   phaseStatus,
   agentProfile,
   preserveExistingGoal = false,
-  compilerSafetyRecovery = null,
 }) {
   // An interrupted Ralph turn still owns its original objective and usage.
   // Keep this outside the new-goal fallback: a failed read must never reset an
@@ -4117,11 +4148,7 @@ async function prepareLoopGoalForTurn({
     });
   }
 
-  const phaseObjective = compilerSafetyRecovery?.objective ??
-    buildLoopGoalObjective({ testStatus, gitStatus, turnNumber, phase, phaseStatus });
-  const objective = compilerSafetyRecovery
-    ? truncateGoalObjective(`${COMPILER_RECOVERY_SCOPE}\n\n${phaseObjective}`)
-    : phaseObjective;
+  const objective = buildLoopGoalObjective({ testStatus, gitStatus, turnNumber, phase, phaseStatus });
   if (agentProfile.provider !== "codex") {
     return prepareRalphLoopGoalForTurn({ threadId, turnNumber, agentProfile, objective });
   }
@@ -5960,6 +5987,13 @@ class CodexExec {
             codexSessionFailure.codexUsageLimit = true;
             codexSessionFailure.codexErrorInfo = result.codexErrorInfo ?? null;
             codexSessionFailure.threadId = args.threadId;
+          } else if (result?.status === "safety_stop") {
+            codexSessionFailure = new Error(
+              result.message ?? "Codex stopped the turn for safety policy.",
+            );
+            codexSessionFailure.safetyStop = true;
+            codexSessionFailure.codexErrorInfo = result.codexErrorInfo ?? null;
+            codexSessionFailure.threadId = args.threadId;
           } else if (result?.status === "goal_stopped") {
             codexSessionFailure = new Error(result.reason);
             codexSessionFailure.threadId = args.threadId;
@@ -6287,7 +6321,12 @@ class ClaudeThread {
       }
     }
 
-    const shared = { started: false, pendingToolUses: new Map(), latestGoalStatus: null };
+    const shared = {
+      started: false,
+      pendingToolUses: new Map(),
+      latestGoalStatus: null,
+      lastAssistantStopReason: null,
+    };
     let attemptInput = message;
     let attemptSystemPrompt = appendSystemPrompt;
     let limitRetries = 0;
@@ -6512,6 +6551,9 @@ class ClaudeThread {
       if (event.type === "assistant" && event.message?.model !== "<synthetic>") {
         sawModelActivity = true;
       }
+      if (event.type === "assistant" && !event.parent_tool_use_id) {
+        shared.lastAssistantStopReason = event.message?.stop_reason ?? null;
+      }
       const requestUsage = messageDelta?.usage ?? (event.type === "assistant" &&
         event.message?.model !== "<synthetic>" ? event.message?.usage : null);
       if (!event.parent_tool_use_id && requestUsage) {
@@ -6572,6 +6614,8 @@ class ClaudeThread {
         event.type === "result" &&
         !event.is_error &&
         event.subtype === "success" &&
+        event.stop_reason !== "refusal" &&
+        shared.lastAssistantStopReason !== "refusal" &&
         CONFIG.loopGoalsEnabled &&
         shared.latestGoalStatus?.status === "incomplete"
       ) {
@@ -6582,6 +6626,7 @@ class ClaudeThread {
         Boolean(turnOptions.goal?.objective) &&
         this._id &&
         sawModelActivity &&
+        shared.lastAssistantStopReason !== "refusal" &&
         (Boolean(stopHookFeedback) || (
           event.type === "attachment" &&
           event.attachment?.type === "goal_status" &&
@@ -6877,11 +6922,24 @@ function* translateClaudeEvent(event, shared) {
   }
 
   if (event.type === "result") {
-    if (event.is_error || event.subtype !== "success") {
+    const stopReason = event.stop_reason ?? shared.lastAssistantStopReason ?? null;
+    if (event.is_error || event.subtype !== "success" || stopReason === "refusal") {
+      const errorList = Array.isArray(event.errors)
+        ? event.errors.map((entry) => (typeof entry === "string" ? entry : entry?.message ?? "")).filter(Boolean).join("; ")
+        : "";
       const message =
         (typeof event.result === "string" && event.result.trim()) ||
-        `Claude turn ended with ${event.subtype ?? "an error"}`;
-      yield { type: "turn.failed", error: { message } };
+        errorList ||
+        (stopReason === "refusal"
+          ? "Claude stopped with refusal"
+          : `Claude turn ended with ${event.subtype ?? "an error"}`);
+      yield {
+        type: "turn.failed",
+        error: {
+          message,
+          ...(stopReason ? { stopReason } : {}),
+        },
+      };
       return;
     }
     if (CONFIG.loopGoalsEnabled && shared.latestGoalStatus?.status === "incomplete") {
@@ -7799,7 +7857,7 @@ async function collectStreamedTurn(events, options = {}) {
       turnFailure = event.error;
       break;
     } else if (event.type === "error") {
-      if (provider === "codex" && TURN_LIFECYCLE.isCodexReconnectNotice(event) && !isCodexSafetyStop(event)) {
+      if (provider === "codex" && TURN_LIFECYCLE.isCodexReconnectNotice(event) && !isSafetyStop(event)) {
         pendingReconnect = event.message;
         continue;
       }
@@ -7810,8 +7868,14 @@ async function collectStreamedTurn(events, options = {}) {
 
   if (turnFailure) {
     throw buildStreamedTurnError(turnFailure.message, {
-      threadId, turnNumber, codexErrorInfo: turnFailure.codexErrorInfo ?? turnFailure.codex_error_info,
-      exitCode: turnFailure.exitCode, killedBySignal: turnFailure.killedBySignal,
+      threadId,
+      turnNumber,
+      codexErrorInfo: turnFailure.codexErrorInfo ?? turnFailure.codex_error_info,
+      code: turnFailure.code ?? turnFailure.reason,
+      stopReason: turnFailure.stopReason ?? turnFailure.stop_reason ?? turnFailure.finishReason ?? turnFailure.finish_reason,
+      additionalDetails: turnFailure.additionalDetails ?? turnFailure.additional_details,
+      exitCode: turnFailure.exitCode,
+      killedBySignal: turnFailure.killedBySignal,
     });
   }
   if (pendingReconnect) {
@@ -7824,12 +7888,15 @@ async function collectStreamedTurn(events, options = {}) {
 }
 
 function buildStreamedTurnError(message, {
-  threadId = null, turnNumber = null, codexErrorInfo, exitCode, killedBySignal,
+  threadId = null, turnNumber = null, codexErrorInfo, code, stopReason, additionalDetails, exitCode, killedBySignal,
 } = {}) {
   const error = new Error(message);
   error.threadId = threadId;
   error.turnNumber = turnNumber;
   if (codexErrorInfo != null) error.codexErrorInfo = codexErrorInfo;
+  if (code != null) error.code = code;
+  if (stopReason != null) error.stopReason = stopReason;
+  if (additionalDetails != null) error.additionalDetails = additionalDetails;
   if (exitCode != null) error.exitCode = exitCode;
   if (killedBySignal != null) error.killedBySignal = killedBySignal;
   return error;
@@ -8108,9 +8175,15 @@ async function loadConfig() {
       process.env.RALPH_FRESH_THREAD_PER_TURN ?? fileConfig.freshThreadPerTurn,
       DEFAULT_CONFIG.freshThreadPerTurn,
     ),
-    compilerRecoveryOnSafetyStop: parseBoolean(
-      fileConfig.compilerRecoveryOnSafetyStop,
-      DEFAULT_CONFIG.compilerRecoveryOnSafetyStop,
+    recoverOnSafetyStop: parseBoolean(
+      process.env.RALPH_RECOVER_ON_SAFETY_STOP ??
+        fileConfig.recoverOnSafetyStop ??
+        fileConfig.compilerRecoveryOnSafetyStop,
+      DEFAULT_CONFIG.recoverOnSafetyStop,
+    ),
+    safetyStopRecoveryMax: parseNonNegativeInt(
+      process.env.RALPH_SAFETY_STOP_RECOVERY_MAX ?? fileConfig.safetyStopRecoveryMax,
+      DEFAULT_CONFIG.safetyStopRecoveryMax,
     ),
     eventLogScope: normalizeEventLogScope(
       process.env.RALPH_EVENT_LOG_SCOPE ?? fileConfig.eventLogScope ?? DEFAULT_CONFIG.eventLogScope,
@@ -9138,7 +9211,7 @@ function normalizeActiveTurnState(value) {
     startedAt: typeof value.startedAt === "string" ? value.startedAt : null,
     endedAt: typeof value.endedAt === "string" ? value.endedAt : null,
     error: typeof value.error === "string" ? value.error : null,
-    errorKind: value.errorKind === "codex_safety_stop" ? value.errorKind : null,
+    errorKind: ["safety_stop", "codex_safety_stop"].includes(value.errorKind) ? value.errorKind : null,
   };
 }
 

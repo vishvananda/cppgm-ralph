@@ -1,3 +1,5 @@
+import { isSafetyStop } from "./provider-safety-stop.js";
+
 const COMPLETE_STATUSES = new Set(["complete", "completed"]);
 
 export function requiresCodexGoalCompletion(goal, provider) {
@@ -76,6 +78,13 @@ export function codexSessionTaskCompletion(records, {
   if (lifecycle.error?.codex_error_info === "usage_limit_exceeded") {
     return { status: "usage_limit", message: lifecycle.error.message ?? "Codex usage limit was reached.",
       codexErrorInfo: lifecycle.error.codex_error_info };
+  }
+  if (lifecycle.error && isSafetyStop(lifecycle.error)) {
+    return {
+      status: "safety_stop",
+      message: lifecycle.error.message ?? "Codex stopped the turn for safety policy.",
+      codexErrorInfo: lifecycle.error.codex_error_info ?? lifecycle.error.codexErrorInfo ?? null,
+    };
   }
   if (requireGoalCompletion) {
     // A bounded tail may omit the goal installed at invocation start. Its

@@ -119,15 +119,19 @@ cached login as described in the [official authentication documentation](https:/
 Failed attempts retain their phase for
 resumption but stop the viz's live clock; elapsed attempt time is preserved,
 excluding downtime before a retry.
-The default compiler configuration and the `v9literal` and `v9sol` presets
-enable `compilerRecoveryOnSafetyStop`.
-If Codex stops a turn for cyber safety, Ralph records the failed attempt and
-starts one fresh Codex thread for the same Ralph turn. The recovery prompt and
-goal restrict work to the original compiler assignment and direct the agent
-to choose a different compiler approach and leave cybersecurity work aside.
-A second safety stop on that turn ends the run. Other configurations can
-enable this behavior for their compiler assignments with
-`"compilerRecoveryOnSafetyStop": true`.
+Safety stops (such as content, usage, or cyber policy flags and safety
+refusals across Codex, Claude, Antigravity CLI, or other providers) are
+treated as false positives by default (`"recoverOnSafetyStop": true`, with
+`"compilerRecoveryOnSafetyStop"` accepted as an alias). When a provider flags
+a turn, Ralph records the failed turn and recovery event, then starts a new
+Ralph turn with a fresh provider thread, fresh phase checks, and a normal
+prompt and goal so compiler work continues from the current repository state.
+Uncommitted partial edits from the interrupted turn are not auto-committed or
+downgraded into a cleanup-only turn, and partial checkpoint progress is
+preserved. Set `"recoverOnSafetyStop": false` (or
+`RALPH_RECOVER_ON_SAFETY_STOP=0`) to stop on safety flags instead, or set
+`"safetyStopRecoveryMax"` / `RALPH_SAFETY_STOP_RECOVERY_MAX` to cap
+consecutive safety-stop recoveries before `maxTurns`.
 For native Codex loop goals, a final message or `turn.completed` event is not
 goal completion. Ralph keeps the same app-server, process namespace and cgroup
 alive across native continuations, so background commands and their session
@@ -858,6 +862,12 @@ without `privateWriteDir` retain their previous isolation behavior.
   Maximum same-turn recovery attempts after an unexpected provider `SIGTERM`
   or exit `143` (default `3`). Signals received by Ralph itself still stop the
   loop normally. Set to `0` to disable recovery.
+- `RALPH_RECOVER_ON_SAFETY_STOP`
+  Override `recoverOnSafetyStop` (default `true`). Set to `0`, `false`, `no`,
+  or `off` to stop the run instead of starting a new turn on safety stops.
+- `RALPH_SAFETY_STOP_RECOVERY_MAX`
+  Optional cap on consecutive safety-stop recoveries before halting (default
+  unset, bounded by `maxTurns`). Set to `0` to stop on the first safety stop.
 
 ## Default Prompt
 

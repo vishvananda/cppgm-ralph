@@ -90,7 +90,6 @@ for (const scenario of ["active-exit", "native-continuation", "native-isolation"
     const config=path.join(root,"config.json");
     await fs.writeFile(config,JSON.stringify({name:"goal-test",provider:"codex",model:"fake",reasoningEffort:"high",
       workdir,useExistingWorkdir:true,stateBaseDir,codexPath:provider,loopGoalsEnabled:true,freshThreadPerTurn:!compilerRecovery,
-      compilerRecoveryOnSafetyStop:compilerRecovery,
       eventLogScope:"run",maxTurns:2,initialStage:"pa1",additionalDirectories:privateWrite?[]:[root],
       resourceLimits:isolated?{enabled:true,memoryMax:"512M",cleanupTimeoutSec:0.2}:false,
       sessionIsolation:privateWrite?{enabled:true,privateWriteDir:privateRoot}:isolated,
@@ -128,22 +127,26 @@ for (const scenario of ["active-exit", "native-continuation", "native-isolation"
       assert.equal(traces.filter(r=>r.method==="thread/resume").length,1);
     }
     const state=JSON.parse(await fs.readFile(path.join(stateDir,"state.json"),"utf8"));
-    assert.equal(state.turnsCompleted,succeeds||scenario==="reopened"?1:0);
+    assert.equal(state.turnsCompleted,scenario==="compiler-recovery"?2:scenario==="compiler-recovery-stopped"?1:succeeds||scenario==="reopened"?1:0);
     assert.equal(state.activePhase,succeeds?null:"audit");
     const events=(await fs.readFile(path.join(stateDir,"events","run.jsonl"),"utf8")).trim().split("\n").map(JSON.parse);
-    assert.ok(events.filter(r=>r.eventType==="ralph.prompt").every(r=>r.turnNumber===1));
+    if (compilerRecovery) {
+      assert.deepEqual(events.filter(r=>r.eventType==="ralph.prompt").map(r=>r.turnNumber),[1,2]);
+    } else {
+      assert.ok(events.filter(r=>r.eventType==="ralph.prompt").every(r=>r.turnNumber===1));
+    }
     assert.equal(events.some(r=>r.eventType==="ralph.goal"&&r.event.action==="complete"),succeeds);
     if (compilerRecovery) {
       const [stopped, recovery] = invocations;
       assert.notEqual(recovery.threadId, stopped.threadId);
-      assert.match(recovery.input, /^A previous attempt ended at a safety stop\./);
-      assert.match(recovery.input, /avoid all cybersecurity-related work/);
+      assert.doesNotMatch(recovery.input, /avoid all cybersecurity-related work|A previous attempt ended at a safety stop/);
       assert.doesNotMatch(recovery.input, /Clean up `audit`|request timed out/);
-      assert.ok(recovery.goal.objective.endsWith(stopped.goal.objective));
+      assert.doesNotMatch(recovery.goal.objective, /cybersecurity|safety stop/);
       const failed = events.filter(r => r.eventType === "ralph.turn-failed");
       assert.deepEqual(failed.map(r => r.threadId), succeeds ? [stopped.threadId] : [stopped.threadId, recovery.threadId]);
-      assert.ok(failed.every(r => r.event.error.kind === "codex_safety_stop"));
-      assert.equal(events.filter(r => r.event?.reason === "compiler_safety_recovery").length, 1);
+      assert.deepEqual(failed.map(r => r.turnNumber), succeeds ? [1] : [1, 2]);
+      assert.ok(failed.every(r => r.event.error.kind === "safety_stop"));
+      assert.equal(events.filter(r => r.event?.reason === "safety_stop_recovery").length, 1);
     }
     if (scenario.startsWith("native-")) {
       assert.equal(events.filter(r=>r.eventType==='ralph.turn-failed').length,0);
