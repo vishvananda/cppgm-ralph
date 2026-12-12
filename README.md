@@ -98,6 +98,10 @@ the usage-limited goal while preserving its objective, budget and usage.
 After provider capacity or transport failures, Ralph also reactivates a blocked native
 goal only when its thread and update timestamp match the recorded provider
 failure. The receipt survives restarts; unrelated blocked goals remain stopped.
+When continuing from a copied provider conversation, set
+`RALPH_CONTINUE_THREAD_ID` to the destination session ID for one launch.
+Ralph uses that session for the interrupted turn, then returns to the configured
+thread policy. An account switch can use this with `--ignore-limit-wait`.
 After an interrupted run without a persisted provider wait,
 `node ralph.js --continue` resumes
 the most recent provider thread for the next turn only (subsequent turns

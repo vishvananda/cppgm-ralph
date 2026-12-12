@@ -406,7 +406,11 @@ async function main() {
   const configuredThreadId = process.env.RALPH_THREAD_ID ?? null;
   // --continue resumes the most recent provider thread for the next turn only;
   // afterwards the configured freshThreadPerTurn behavior applies again.
-  let continueThreadId = persistedLimitResume?.threadId ?? null;
+  const requestedContinueThreadId = process.env.RALPH_CONTINUE_THREAD_ID?.trim() || null;
+  let continueThreadId = requestedContinueThreadId ?? persistedLimitResume?.threadId ?? null;
+  if (requestedContinueThreadId && !configuredThreadId) {
+    log(`Resuming selected thread ${requestedContinueThreadId} for the next turn`);
+  }
   const authenticationFailure = interruptedCodexAuthentication(state);
   if (!configuredThreadId && !continueThreadId && authenticationFailure && startupAgentProfile.provider === "codex") {
     continueThreadId = authenticationFailure.threadId;
