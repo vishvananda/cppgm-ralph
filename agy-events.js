@@ -21,7 +21,7 @@ export function isAgyFileEditTool(name) {
 
 // agy reports fresh input separately from cache reads, and thinking is
 // already included in output. Ralph uses inclusive input and output totals.
-function normalizeAgyUsage(usage) {
+export function normalizeAgyUsage(usage) {
   const input = Number(usage.input_tokens) || 0;
   const cached = Number(usage.cache_read_tokens) || 0;
   const output = Number(usage.output_tokens) || 0;

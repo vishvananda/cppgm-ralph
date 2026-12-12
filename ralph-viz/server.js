@@ -32,6 +32,7 @@ import { augmentSourceResponsibilityProgress } from "./source-responsibilities.j
 import { archivedRepositoryUrl, resolveRunRepositoryUrl } from "../run-repository-url.js";
 import { AGY_DEFAULT_MODEL, agyModelEffort } from "../agy-events.js";
 import { addAgyFileDetails } from "../agy-file-events.js";
+import { enrichAgySubagentEvents } from "../agy-subagent-events.js";
 
 const ROOT_DIR = process.cwd();
 const RALPH_DIR = path.join(ROOT_DIR, ".ralph");
@@ -61,7 +62,7 @@ const CODEX_TAIL_SESSION_MAX_BYTES = 24 * 1024 * 1024;
 const CODEX_SESSION_INDEX_TTL_MS = 2_000;
 const RUN_RESPONSE_TURN_MAX_BYTES = 8 * 1024 * 1024;
 const RUN_USAGE_REFRESH_INTERVAL_MS = 15 * 1000;
-const RUN_USAGE_CACHE_VERSION = 31;
+const RUN_USAGE_CACHE_VERSION = 32;
 const COMPARE_PA_COSTS_CACHE_VERSION = 4;
 const RUN_USAGE_CACHE_DIR = "usage-cache";
 const RUN_STRUCTURE_CACHE_VERSION = 2;
@@ -377,6 +378,7 @@ async function readTailRunWithCodexSession(filePath, detailOptions) {
 }
 
 async function appendSubagentEvents(events) {
+  events = await enrichAgySubagentEvents(events);
   const additions = await collectSubagentEvents(events, {
     claudeDir: CLAUDE_PROJECTS_DIR,
     codexDir: CODEX_DIR,
@@ -398,6 +400,7 @@ async function appendSubagentEvents(events) {
 }
 
 async function appendSubagentUsageEvents(events) {
+  events = await enrichAgySubagentEvents(events);
   const additions = await collectSubagentEvents(events, {
     claudeDir: CLAUDE_PROJECTS_DIR,
     codexDir: CODEX_DIR,
@@ -1364,7 +1367,9 @@ async function refreshStaleFastRunUsageSummary(shape, filePath, fileBase, stat, 
     : [];
 
   if (deltaEvents.length) {
-    if (deltaEvents.some(isTurnAttemptBoundaryEvent)) {
+    if (deltaEvents.some((event) => isTurnAttemptBoundaryEvent(event) ||
+        (event.eventType === "item.completed" && event.event?.item?.provider === "agy" &&
+          event.event.item.type === "subagent"))) {
       // Finalize completed turns from the complete Ralph log. Incremental
       // fragments cannot safely bridge a long reasoning interval or distinguish
       // it from a recorded restart/quota wait without the preceding boundary.
@@ -1790,6 +1795,7 @@ function usageThreadAttribution(events, rootModel = null) {
     if (!childThreadId) continue;
     const child = ensure(childThreadId);
     if (item.model) child.model = item.model;
+    else if (item.usage?.model_usage?.length) child.model = null;
     child.parentThreadId = item.parent_thread_id ?? record.threadId ?? child.parentThreadId ?? null;
     if (hasTokenUsage(item.usage) && (!hasTokenUsage(child.usage) || usageMagnitude(item.usage) > usageMagnitude(child.usage))) {
       child.usage = item.usage;
@@ -2007,7 +2013,8 @@ async function readRunUsageSummary(shape, filePath, fileBase, usageMode) {
   const sessionStats = precision ? await codexSessionStatsForThreadIds(threadIds) : [];
   if (precision) {
     const cacheEntry = await readRunUsageCacheEntry(shape, fileBase, stat, precision);
-    if (cacheEntry && cacheSessionStatsMatch(cacheEntry.codexSessions, sessionStats)) {
+    if (cacheEntry && cacheSessionStatsMatch(cacheEntry.codexSessions, sessionStats) &&
+        cachedAgyChildUsageMatches(cacheEntry.summary?.threadUsages, usageEvents)) {
       return normalizeRunUsageSummary(cacheEntry.summary, stat, fileBase);
     }
     if (cacheEntry && precision === "fast") {
@@ -2030,6 +2037,15 @@ async function readRunUsageSummary(shape, filePath, fileBase, usageMode) {
     await writeRunUsageCache(shape, fileBase, stat, precision, latestSessionStats, summary);
   }
   return summary;
+}
+
+function cachedAgyChildUsageMatches(threadUsages, events) {
+  const cached = new Map((threadUsages ?? []).map(({ threadId, usage }) => [threadId, usage]));
+  return events.every((event) => {
+    const item = event.event?.item;
+    if (item?.provider !== "agy" || !item.agent_thread_id || !item.usage) return true;
+    return sameTokenUsage(cached.get(item.agent_thread_id), item.usage);
+  });
 }
 
 async function buildRunUsageSummary(filePath, fileBase, stat, events, precision) {

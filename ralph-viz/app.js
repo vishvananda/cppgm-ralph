@@ -3291,7 +3291,7 @@ function buildSubagentStats(records, estimateModel = null) {
         : 0;
     if (!(durationMs > 0)) {
       missingRuntimeCount += 1;
-      if (estimateModel?.durationMs > 0) {
+      if (!Object.hasOwn(item, "child_last_activity_at") && estimateModel?.durationMs > 0) {
         durationMs = estimateModel.durationMs;
         estimatedRuntimeCount += 1;
       }
@@ -3315,7 +3315,9 @@ function buildSubagentStats(records, estimateModel = null) {
     }
     toolUses += Math.max(0, Number(item.tool_uses) || 0);
     if (durationMs > 0) {
-      intervals.push({ start: time - durationMs, end: time });
+      const end = Date.parse(item.child_last_activity_at ?? "");
+      const intervalEnd = Number.isFinite(end) ? end : time;
+      intervals.push({ start: intervalEnd - durationMs, end: intervalEnd });
     }
   }
 

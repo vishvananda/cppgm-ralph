@@ -14,6 +14,7 @@ import "../ralph-viz/comparison-run-visibility.js";
 import { VIEWER_ASSET_NAMES } from "../ralph-viz/viewer-assets.js";
 import { archivedRepositoryUrl, repositoryRunPrefix, resolveRunRepositoryUrl } from "../run-repository-url.js";
 import { addAgyFileDetails } from "../agy-file-events.js";
+import { enrichAgySubagentEvents } from "../agy-subagent-events.js";
 import {
   collectSubagentEvents,
   DEFAULT_CLAUDE_PROJECTS_DIR,
@@ -573,7 +574,9 @@ function fingerprint(value) {
 async function exportImplementationFingerprint() {
   const sources = [
     SCRIPT_FILE,
+    path.join(REPO_ROOT, "agy-events.js"),
     path.join(REPO_ROOT, "agy-file-events.js"),
+    path.join(REPO_ROOT, "agy-subagent-events.js"),
     path.join(REPO_ROOT, "run-repository-url.js"),
     path.join(REPO_ROOT, "scripts", "compare-pa-costs.js"),
     path.join(REPO_ROOT, "subagent-events.js"),
@@ -837,7 +840,8 @@ async function exportRun(run, options, comparison, prepared, implementation) {
     workDir: options.workDir,
     onSourceFile,
   });
-  const runEvents = await addAgyFileDetails(displayEvents, { onSourceFile });
+  const fileEvents = await addAgyFileDetails(displayEvents, { onSourceFile });
+  const runEvents = await enrichAgySubagentEvents(fileEvents, { onSourceFile });
   const codexUsageEvents = await collectCodexUsageEvents(runEvents, options, onSourceFile);
   const subagentEvents = await collectSubagentEvents(runEvents, {
     claudeDir: options.claudeDir,

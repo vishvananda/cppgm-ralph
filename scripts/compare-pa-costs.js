@@ -9,6 +9,7 @@ import "../ralph-viz/model-pricing.js";
 import "../ralph-viz/assignment-layouts.js";
 import "../ralph-viz/turn-lifecycle.js";
 import { compactRunUsageEvent } from "../run-usage-events.js";
+import { enrichAgySubagentEvents } from "../agy-subagent-events.js";
 import {
   collectSubagentEvents,
   DEFAULT_CLAUDE_PROJECTS_DIR,
@@ -1287,7 +1288,7 @@ async function summarizeRun(run, options) {
   const spec = run.spec;
   const filePath = resolveRunFile(spec, options.ralphDir);
   const state = readRunState(filePath);
-  const rawEvents = await readJsonl(filePath);
+  const rawEvents = await enrichAgySubagentEvents(await readJsonl(filePath));
   const subagentEvents = await collectSubagentEvents(rawEvents, {
     claudeDir: options.claudeDir,
     codexDir: path.basename(options.codexDir) === "sessions"
