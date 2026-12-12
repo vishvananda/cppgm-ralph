@@ -89,7 +89,7 @@ export function pollingPattern(argv) {
   }
   const loop = /^\s*until\s+(.+);\s*do\s+sleep\s+[1-9]\d*;\s*done(?:\s*;\s*(.*))?\s*$/.exec(script);
   if (!loop) return null;
-  const wait = /^(?:(.+?)\s*&&\s*)?!\s+pgrep\s+-f\s+(?:'([\w./ -]+)'|"([\w./ -]+)")\s*>\s*\/dev\/null(?:\s*&&\s*(.+))?$/.exec(loop[1]);
+  const wait = /^(?:(.+?)\s*&&\s*)?!\s+pgrep\s+-f\s+(?:'([\w./= -]+)'|"([\w./= -]+)")\s*>\s*\/dev\/null(?:\s*&&\s*(.+))?$/.exec(loop[1]);
   if (!wait || (wait[1] && !readOnlyGuard(wait[1].trim())) ||
       (wait[4] && !readOnlyGuard(wait[4].trim())) ||
       (loop[2] && !readOnlyCommands(loop[2].trim(), true))) return null;
