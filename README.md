@@ -484,31 +484,85 @@ without SDK dependencies or auth.
 
 `scripts/configure-rustgm-v1.py` installs the V1 Sol, Neon and Opus
 profiles and their phase templates beside existing student checkouts. Each
-checkout starts from the same `rustgm-assignments` export with
-`examples/rustgm-v1/AGENTS.md` and `spec.md` committed on top. Pass the
-two pinned commits as `--assignments-revision` and `--scaffold-revision`.
-The generated profiles expect `v1sol`, `v1neon`, and `v1opus` under the
-work directory and separate 200 GiB mounts under `private/rustgm-<name>`.
+checkout starts from the same pinned `rustgm-assignments` export. Commit the
+current `examples/rustgm-v1/AGENTS.md` and `spec.md` on top of that export as
+one shared scaffold commit. Pass the two full commit hashes as
+`--assignments-revision` and `--scaffold-revision`. The generated profiles
+expect `v1sol`, `v1neon` and `v1opus` under the work directory and separate
+200 GiB mounts under `private/rustgm-<name>`.
 
-From each checkout, run `make setup-backend`, `make setup-rust-src`, and
-`make test-upstream` to prepare and verify the locked course inputs. The
-Ralph adapter builds the student compiler once for each check and converts
-the course suites into counted stage reports. PA37 is one
-integrated acceptance gate that requires the full self-hosting driver.
-Implementation, every-third-checkpoint review, and final audit follow the
-same flow as V9 Sol. The protected-path audit allows student source, Cargo
-metadata, stage notes, personal fixtures, and edits to existing reference
-sidecars. The specification requires a reduction, applicable rule, pinned
-assignment revision, and passing validation for each correction. The same
-required check applies the [RustGM source size limits](examples/rustgm-v1/spec.md) to
-`src/` in every phase using the syntax-aware Rust audit shared with V5 Rust.
-The setup script installs the pinned audit dependencies in a local virtual
-environment. For an existing checkout, prepare that environment with
-`python3 scripts/rustgm-check.py setup-audit` from the Ralph repository.
+Use an export with PA1–45, pinned backend and reference locks, and the
+schema 1 verification driver. Run `make setup-backend setup-rust-src
+setup-reference` and `make test-upstream` in each checkout. The protected-path
+audit allows student source, Cargo metadata, stage notes, personal fixtures
+and edits to existing reference sidecars. Document each correction with a
+reduction, applicable rule, pinned revision and validation. The same check
+applies [RustGM source size limits](examples/rustgm-v1/spec.md) to `src/`.
+For an existing installation run `python3 scripts/rustgm-check.py setup-audit`
+from the Ralph repository if the audit environment is missing.
 
-Use `assignmentLayout: "rustgm"` for the 37-stage RustGM view. Its
-comparison milestones are independent of CPPGM. A full static export with
-RustGM uses canonical `--through pa80`.
+#### Verification and repairs
+
+Run `python3 /path/to/cppgm-ralph/scripts/rustgm-check.py COMMAND paN` from
+the checkout. The adapter builds the seed once before dispatching to the
+export's driver. It reads fresh JSON reports and uses the published gate
+lists and case counts. The pre-PA38 adapter remains available for runs
+still using the older release.
+
+| Command | Coverage |
+| --- | --- |
+| `prior` | Earlier full suites through a PA37 target. For PA38 and later, only earlier text suites run on each implementation or checkpoint turn. |
+| `progress` | Current ordinary suite, including its required native and hosted checks. PA37 runs full inception. PA45 defers final self-hosting. |
+| `stage` | Full acceptance of this one PA. |
+| `through` | Full acceptance through the target, stopping at the first failing PA. |
+| `scan` | Diagnostic sweep through the target that continues past failing suites. |
+
+Ralph checks prior work, current progress and protected files during
+implementation and every third accepted checkpoint review. The audit
+reviews the implementation and runs focused validation. Ralph checks the
+file audit and enters `verify` for exhaustive acceptance on the final
+compiler. A clean passing verification advances without an extra provider
+turn. A failure at an earlier PA redirects implementation and audit to that
+PA. The saved `pendingVerification` target survives restarts. Each completed
+repair triggers fresh verification through that target, skipping provider
+turns on unaffected PAs. A failure at the target itself goes to the
+verification worker.
+
+The PA37 and PA45 gates use the exported LowIR compatibility path at
+`-O3`. Ralph requires the matching compiler digest, complete ladder,
+comparison of native artifacts and negative controls. Reuse is owned by
+the pinned driver. The ordinary PA45 suite cannot substitute for final
+self-hosting. Runtime coverage reports distinguish executed and compile-only
+fixtures. Ralph keeps its bounded evidence under `obj/ralph-verification`.
+
+#### Updating a stopped run
+
+1. Stop at a verified turn boundary. Save the checkout tip. Merge the new
+   shared scaffold commit, including its pinned export parent. Resolve
+   reference edits against the new oracles, preserve student work and
+   commit the integration. Refresh the locked inputs as above.
+2. From the Ralph repository, dry-run the upgrade using the full SHAs.
+
+   ```bash
+   python3 scripts/configure-rustgm-v1.py --upgrade v1sol \
+     --assignments-revision "$assignments_revision" --scaffold-revision "$scaffold_revision"
+   ```
+
+3. Repeat with `--apply` to install. The command checks the pins and
+   runs the protected-file and size audit against the scaffold tree. It
+   keeps the tree under `refs/ralph/audit-base/<assignments SHA>`, updates
+   `checks.fileAudit.command` and the release pins together, and backs up
+   the prior config, templates and state in the run's
+   `release-backups/<assignments SHA>`. It preserves provider and resource
+   settings, turn counts and event logs. The new baseline discards stale
+   checkpoints and rechecks the last completed PA before normal progression.
+4. Start the existing config normally with fresh checks. Do not reuse the
+   last check record or resume an old provider goal across releases.
+   Verify the new audit tree in the first log. Repeat per worker.
+
+Use `assignmentLayout: "rustgm"` for the 45-stage view. Canonical PA44–80
+retain their old IDs. New RustGM stages extend the static export range
+through `--through pa88`.
 
 ### Example CPPGM run config
 

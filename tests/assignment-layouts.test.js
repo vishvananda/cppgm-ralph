@@ -21,7 +21,16 @@ test("RustGM stages and costs remain separate from CPPGM in mixed comparisons", 
   const all = layout.comparisonRows(comparison);
   assert.equal(all.reduce((sum, row) => sum + row.runs[0].cost, 0), 37);
   assert.equal(all.reduce((sum, row) => sum + row.runs[1].cost, 0), 74);
-  assert.equal(layout.comparisonThrough("rustgm"), 80);
+  assert.equal(layout.comparisonThrough("rustgm"), 88);
+  const current = layout.comparisonRows({
+    ...comparison, through: "pa88",
+    rows: [...comparison.rows, { pa: "pa45", runs: [null, { status: "complete", cost: 5 }] }],
+  }, "rustgm");
+  assert.equal(current.length, 45);
+  assert.equal(current[37].label, "RustGM PA38 · Host tools and procedural macros");
+  assert.equal(current[44].label, "RustGM PA45 · Frontend acceptance");
+  assert.equal(current[44].runs[1].cost, 5);
+  assert.equal(current[44].runs[0].status, "not required");
   assert.equal(layout.sourcePaForTarget("v9", "rustgm", 1), null);
   assert.equal(layout.inferLayoutId("v1neon-gemini-4-neon-high"), "rustgm");
 });

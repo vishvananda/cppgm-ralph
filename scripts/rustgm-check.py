@@ -2,12 +2,14 @@
 """Run pinned RustGM tests and student audits for Ralph."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
 
 CASE_LINE = re.compile(r"^(pa\d+/[^:]+): (PASS|FAIL)(?: \(| —|$)")
@@ -96,34 +98,150 @@ def count_stage(stage, expected, env):
     return passed, total
 
 
-def test(stage, through):
-    with Path("export.json").open() as stream:
-        counts = json.load(stream)["cases"]
-    stages = [f"pa{i}" for i in range(1, int(stage[2:]) + 1)] if through else [stage]
-    if any(name not in counts for name in stages):
+CASE_GATES = {"text", "host-tools", "consumers"}
+
+
+def self_host_evidence(stage, summary, seed):
+    final = stage == "pa45"
+    ladder = summary["full_ladder" if final else "ladder"]
+    controls = summary["negative_controls"]
+    comparison = summary["comparison"]
+    if (summary["stage"] != stage or summary["passed"] is not True
+            or summary["stage0_sha256"] != seed or summary["artifact"] != "lowir"
+            or summary["optimization"] != 3 or comparison["bringup_records"] != 0
+            or not comparison["outputs"]["object"]["sha256"] or not comparison["linked_compiler"]["sha256"]
+            or ladder["passed"] is not True or (ladder["total"] <= 0 if final else ladder["through"] != 24)
+            or controls["perturbed_stage2_rejected"] is not True
+            or controls["bringup_record_rejected"] is not True):
+        raise ValueError(f"{stage}: incomplete self-hosting evidence")
+    for key in ("stage1", "stage2"):
+        action = "reused" if summary[key]["reused"] else "rebuilt"
+        print(f"{stage} {key} {action}", flush=True)
+
+
+def check_gate(stage, name, details, row, seed):
+    """Count cases only where the grader reports an exhaustive case inventory."""
+    passed = row["passed"] is True
+    failures = row["failures"]
+    if passed and (row["status"] != 0 or failures or row.get("error")):
+        raise ValueError(f"{stage}/{name}: contradictory verification result")
+    if name == "self-hosting" and passed:
+        self_host_evidence(stage, row["stages"], seed)
+    for part in row.get("coverage", []):
+        print(f"{stage}/{name} executed {len(part.get('executed', []))}, "
+              f"compile only {len(part.get('compile_only', []))}, rejected {len(part.get('rejected', []))}")
+    if not passed:
+        for failure in failures:
+            print(f"{stage}/{failure['case']}: ERROR: {str(failure.get('errors') or name)[:350]}")
+        if not failures or row.get("error"):
+            diagnostic = row.get("error") or row.get("diagnostic") or "required check failed"
+            print(f"{stage}/{name}: ERROR: {diagnostic} (log {row.get('log')})", flush=True)
+    if name not in CASE_GATES:
+        return int(passed)
+    expected = details["count"]
+    # A consumer report can have all cases passing while failing reproducibility or lint.
+    ancillary = int(name == "consumers")
+    if (row.get("scope") != "full" or row.get("count") != expected
+            or len({f["case"] for f in failures}) != len(failures) or len(failures) > expected):
+        if passed:
+            raise ValueError(f"{stage}/{name}: incomplete or filtered case evidence")
+        return 0
+    if not passed and not failures and not ancillary:
+        return 0
+    return expected - len(failures) + ancillary * int(passed)
+
+
+def verify_stage(stage, export, mode, env, seed):
+    contract = export["verification"]["stages"][stage]
+    gates = ["text"] if mode == "progress" else contract[mode]
+    deferred = [gate for gate in contract["full"] if gate not in gates]
+    if not gates or len(set(gates)) != len(gates) or not set(gates) <= set(contract["full"]):
+        raise ValueError(f"{stage}: invalid verification plan")
+    total = sum(contract["gates"][gate]["count"] + int(gate == "consumers") if gate in CASE_GATES
+                else 1 for gate in gates)
+    if deferred:
+        print(f"{stage} deferred to full verification: {', '.join(deferred)}")
+    print(f"{stage}/course: running {total} tests", flush=True)
+    command = [sys.executable, "scripts/verify_assignment.py", stage, "--mode", mode,
+               "--app", env["RUSTGM_TEST_APP"], "--jobs", env.get("RUSTGM_TEST_JOBS", "4"),
+               "--artifact", "lowir", "--work", "obj/ralph-verification"]
+    if mode == "progress":
+        command.extend(["--gate", "text"])
+    with tempfile.TemporaryDirectory(dir="obj", prefix="ralph-check-") as temp:
+        output = Path(temp).resolve() / "report.json"
+        result = subprocess.run([*command, "--json-out", output], env=env, stdout=subprocess.DEVNULL)
+        report = json.loads(output.read_bytes())
+    rows = report["gates"]
+    success = result.returncode == 0
+    if (report.get("error") or report["schema"] != 1 or report["stage"] != stage or report["mode"] != mode
+            or report["source_commit"] != export["source_commit"] or report["app"] != env["RUSTGM_TEST_APP"]
+            or (report["app_sha256"] != seed and (success or report["app_sha256"] is not None))
+            or report["required"] != contract["full"] or report["selected"] != gates
+            or report["deferred"] != deferred or [row["gate"] for row in rows] != gates
+            or report["exit_status"] != result.returncode or report["passed"] is not success
+            or report["accepted"] is not (mode == "full" and success)):
+        raise ValueError(f"{stage}: inconsistent verification report: {report.get('error') or report.get('evidence')}")
+    print(f"Evidence: {report['evidence']}")
+    done = sum(check_gate(stage, gate, contract["gates"][gate], row, seed)
+               for gate, row in zip(gates, rows))
+    if success != (done == total):
+        raise ValueError(f"{stage}: verification disagrees with gate results")
+    return done, total
+
+
+def test(stage, mode):
+    export = json.loads(Path("export.json").read_text())
+    counts = export["cases"]
+    number = int(stage[2:])
+    through = mode in {"through", "scan", "prior"}
+    last = number - int(mode == "prior")
+    stages = [f"pa{i}" for i in range(1, last + 1)] if through else [stage]
+    if stage not in counts or any(name not in counts for name in stages):
         raise ValueError(f"{stage} is outside the RustGM student export")
+    plan = export.get("verification")
+    if plan and (plan["schema"] != 1 or plan["driver"] != "scripts/verify_assignment.py"):
+        raise ValueError("unsupported RustGM verification contract")
+    if not plan and number >= 38:
+        raise ValueError("PA38+ requires a pinned export with verification metadata")
+    quick = mode == "prior" and number >= 38
+    if quick:
+        print("Deferred to verification: prior consumers, driver, self-hosting, host tools and native checks.")
+        stages = [name for name in stages if "text" in plan["stages"][name]["full"]]
     env = os.environ.copy()
-    env.pop("RUSTGM_TEST_APP", None)
-    if print_output(["make", "--no-print-directory", "all"], env) != 0:
-        print(f"===== {stages[0]} =====")
-        print(f"{stages[0]}/build: ERROR: the student compiler failed to build")
+    for key in ("RUSTGM_TEST_APP", "RUSTGM_STAGE0", "PA37_WORK", "PA45_WORK", "MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS"):
+        env.pop(key, None)
+    if stages and print_output(["make", "--no-print-directory", "all"], env) != 0:
+        print(f"{stage}/build: ERROR: the student compiler failed to build")
         return 1
-    env["RUSTGM_TEST_APP"] = str(Path("obj/student/release/rustgm").resolve())
+    app = Path("obj/student/release/rustgm").resolve()
+    env["RUSTGM_TEST_APP"] = str(app)
+    seed = None
+    if stages and plan:
+        with app.open("rb") as stream:
+            seed = hashlib.file_digest(stream, "sha256").hexdigest()
     passed = total = 0
     for name in stages:
         print(f"===== {name} =====", flush=True)
-        expected = counts[name]
-        print(f"{name}/course: running {stage_size(name, expected)} tests", flush=True)
-        stage_passed, stage_total = count_stage(name, expected, env)
-        passed += stage_passed
-        total += stage_total
-        status = "PASS" if stage_passed == stage_total else "FAIL"
-        print(f"{name}/course: {status} ({stage_passed}/{stage_total})", flush=True)
-        if status == "FAIL":
-            print(f"===== TEST SUMMARY: {passed} / {total} TESTS PASSED =====")
-            return 1
-    print(f"===== ALL TESTS PASSED SUCCESSFULLY! ({passed}/{total}) =====")
-    return 0
+        if plan:
+            scope = "progress" if quick else "ordinary" if mode == "progress" and name == "pa45" else "full"
+            done, size = verify_stage(name, export, scope, env, seed)
+        else:
+            print(f"{name}/course: running {stage_size(name, counts[name])} tests", flush=True)
+            done, size = count_stage(name, counts[name], env)
+        passed += done
+        total += size
+        status = "PASS" if done == size else "FAIL"
+        print(f"{name}/course: {status} ({done}/{size})", flush=True)
+        if status == "FAIL" and mode != "scan":
+            break
+    if quick:
+        # This generic prerequisite is never a full through report.
+        print(f"Prior text checks: {passed}/{total}")
+    elif passed == total:
+        print(f"===== ALL TESTS PASSED SUCCESSFULLY! ({passed}/{total}) =====")
+    else:
+        print(f"===== TEST SUMMARY: {passed} / {total} TESTS PASSED =====")
+    return int(passed != total)
 
 
 def editable_references(base, changed):
@@ -176,7 +294,7 @@ def setup_audit():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
-    for command in ("stage", "through"):
+    for command in ("stage", "through", "progress", "prior", "scan"):
         subcommands.add_parser(command).add_argument("stage")
     subcommands.add_parser("audit").add_argument("base")
     subcommands.add_parser("setup-audit")
@@ -188,8 +306,8 @@ def main():
             return setup_audit()
         if not re.fullmatch(r"pa(?:[1-9]|[1-9][0-9])", args.stage):
             raise ValueError(f"invalid stage: {args.stage}")
-        return test(args.stage, args.command == "through")
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return test(args.stage, args.command)
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
         print(f"RustGM check failed: {error}", file=sys.stderr)
         return 1
 

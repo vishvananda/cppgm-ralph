@@ -54,7 +54,7 @@ Options:
   --out <dir>           Output directory (default: ./ralph-viz-static)
   --run <spec>          Run to export; repeatable. Defaults to all published runs
   --runs <a,b,c>        Comma-separated run specs
-  --through <paN|N>     Last canonical PA (pa80 for RustGM, pa43 for V9, otherwise pa39)
+  --through <paN|N>     Last canonical PA (pa88 for RustGM, pa43 for V9, otherwise pa39)
   --ralph-dir <dir>     Ralph state dir (default: ~/work/.ralph)
   --codex-dir <dir>     Codex sessions dir (default: ~/.codex/sessions)
   --claude-dir <dir>    Claude projects dir (default: ~/.claude/projects)

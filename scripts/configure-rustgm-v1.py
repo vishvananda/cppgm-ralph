@@ -2,9 +2,12 @@
 """Install the Ralph configurations and phase templates for the RustGM V1 cohort."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
+import re
 import shlex
+import shutil
 import subprocess
 import sys
 
@@ -18,42 +21,39 @@ PROFILES = {
 }
 
 
-def config_for(name, work, release, assignments_revision, scaffold_revision):
+def config_for(name, work, release, assignments_revision, scaffold_revision, audit_base=None):
     provider, model = PROFILES[name]
     check = f"python3 {shlex.quote(str(ROOT / 'scripts/rustgm-check.py'))}"
     full = f"{check} through {{{{testStage}}}}"
-    prior = (
-        "n={{stageNumber}}; if [ \"$n\" -le 1 ]; then "
-        "echo '===== ALL TESTS PASSED SUCCESSFULLY! (0/0) ====='; "
-        f"else {check} through pa$((n - 1)); fi"
-    )
+    progress = f"{check} progress {{{{testStage}}}}"
     return {
         "name": name, "provider": provider, "model": model, "reasoningEffort": "xhigh",
         "baseDir": str(work), "workdir": str(work / name), "useExistingWorkdir": True,
         "stateBaseDir": str(work / ".ralph"), "assignmentLayout": "rustgm",
-        "initialStage": "pa1", "stopAfterStage": "pa37", "maxTurns": 500,
+        "initialStage": "pa1", "stopAfterStage": "pa45", "maxTurns": 500,
         "testCommand": full,
         "checks": {
             "tests": {"command": full, "kind": "test", "primary": True, "required": True},
-            "priorThroughTests": {"command": prior, "kind": "test", "required": True},
-            "stageTests": {"command": f"{check} stage {{{{testStage}}}}", "kind": "test",
+            "priorChecks": {"command": f"{check} prior {{{{testStage}}}}", "required": True},
+            "stageTests": {"command": progress, "kind": "test",
                            "primary": True, "required": False},
-            "fileAudit": {"command": f"{check} audit {scaffold_revision}", "required": True},
+            "fileAudit": {"command": f"{check} audit {audit_base or scaffold_revision}", "required": True},
             "stageProgress": {"command": "ralph:current-stage-progress stageTests {{testStage}}",
-                              "required": True, "dependsOn": ["priorThroughTests"]},
+                              "required": True, "dependsOn": ["priorChecks"]},
             "stageProgressPreserved": {
                 "command": "ralph:current-stage-progress stageTests {{testStage}} mode=preserve",
-                "required": True, "dependsOn": ["priorThroughTests"],
+                "required": True, "dependsOn": ["priorChecks"],
             },
         },
         "phases": [
             {"name": "implement", "checkpointOnRequiredChecks": True,
              "checkpointPhase": "checkpointAudit", "checkpointPhaseEvery": 3,
-             "checks": ["priorThroughTests", "stageTests", "fileAudit", "stageProgress"]},
+             "checks": ["priorChecks", "stageTests", "fileAudit", "stageProgress"]},
             {"name": "checkpointAudit", "checkpointOnly": True, "runWhenChecksPass": True,
              "returnPhaseOnIncompletePrimary": "implement",
-             "checks": ["priorThroughTests", "stageTests", "fileAudit", "stageProgressPreserved"]},
-            {"name": "audit", "runWhenChecksPass": True, "checks": ["fileAudit", "tests"]},
+             "checks": ["priorChecks", "stageTests", "fileAudit", "stageProgressPreserved"]},
+            {"name": "audit", "runWhenChecksPass": True, "checks": ["fileAudit"]},
+            {"name": "verify", "repairEarlierStages": True, "checks": ["fileAudit", "tests"]},
         ],
         "loopGoalsEnabled": True, "freshThreadPerTurn": True, "eventLogScope": "run",
         "sandboxMode": "danger-full-access", "approvalPolicy": "never",
@@ -72,9 +72,114 @@ def config_for(name, work, release, assignments_revision, scaffold_revision):
             "sourceRevision": release["source_commit"],
             "assignmentsRepository": "https://github.com/vishvananda/rustgm-assignments",
             "assignmentsRevision": assignments_revision, "scaffoldRevision": scaffold_revision,
-            "backendLockSha256": release["backend_lock_sha256"], "requiredThrough": "pa37",
+            "backendLockSha256": release["backend_lock_sha256"], "requiredThrough": "pa45",
+            "auditAssignmentsRevision": assignments_revision, "auditBaseTree": audit_base or scaffold_revision,
         },
     }
+
+
+def git(checkout, *args):
+    return subprocess.check_output(["git", "-C", checkout, *args], text=True).strip()
+
+
+def validate_release(checkout, assignments, scaffold):
+    """Require an independently pinned course tree with just the two approved additions."""
+    if not all(re.fullmatch("[0-9a-f]{40}", sha) for sha in (assignments, scaffold)):
+        raise ValueError("use full assignments and scaffold commit SHAs")
+    if git(checkout, "show", "-s", "--format=%P", scaffold) != assignments:
+        raise ValueError("scaffold must be based on the pinned assignments release")
+    git(checkout, "merge-base", "--is-ancestor", scaffold, "HEAD")
+    if set(git(checkout, "diff", "--name-only", assignments, scaffold).splitlines()) != {"AGENTS.md", "spec.md"}:
+        raise ValueError("unexpected changes in scaffold")
+    for name in ("AGENTS.md", "spec.md"):
+        if git(checkout, "rev-parse", f"{scaffold}:{name}") != git(checkout, "hash-object", str(TEMPLATES / name)):
+            raise ValueError(f"scaffold needs the current {name}")
+    release = json.loads(git(checkout, "show", f"{assignments}:export.json"))
+    if set(release["cases"]) != {f"pa{n}" for n in range(1, 46)} or release.get("handouts_only"):
+        raise ValueError("expected a complete graded PA1–45 export")
+    plan = release.get("verification", {})
+    if (plan.get("schema") != 1 or plan.get("driver") != "scripts/verify_assignment.py"
+            or not (checkout / "scripts/verify_assignment.py").is_file()
+            or set(plan.get("stages", {})) != set(release["cases"])
+            or any("self-hosting" not in plan["stages"][stage]["full"] for stage in ("pa37", "pa45"))):
+        raise ValueError("export does not contain complete RustGM verification metadata")
+    if json.loads((checkout / "export.json").read_text()) != release:
+        raise ValueError("checkout export.json does not match the pinned revision")
+    if hashlib.sha256((checkout / "backend.lock.json").read_bytes()).hexdigest() != release["backend_lock_sha256"]:
+        raise ValueError("incorrect backend pin")
+    reference = json.loads((checkout / "reference.lock.json").read_text())
+    if any(reference[key] != release[key] for key in ("source_commit", "backend_lock_sha256")):
+        raise ValueError("incorrect reference pin")
+    return release, git(checkout, "rev-parse", f"{scaffold}^{{tree}}")
+
+
+def upgrade_state(state):
+    """Requalify the last completed milestone before resuming the normal sequence."""
+    if state.get("activeTurn") or state.get("pendingVerification") or state.get("activeSubset"):
+        raise ValueError("finish the interrupted turn or repair before upgrading")
+    if state.get("activeStage"):
+        previous = int(state["activeStage"].removeprefix("pa")) - 1
+    elif state.get("lastExitCode") == 0:
+        status = state["lastTestStatus"]
+        if not status.get("allTestsPassed"):
+            raise ValueError("missing successful previous milestone")
+        previous = int(status["passingThrough"].removeprefix("pa"))
+    else:
+        raise ValueError("cannot establish the previous milestone")
+    if not 0 <= previous <= 45:
+        raise ValueError("previous milestone outside the new course")
+    return {
+        **state, "activeStage": f"pa{max(1, previous)}", "activePhase": "verify" if previous else "implement",
+        "phaseAttempted": False, "pendingCheckpoint": None, "checkpointReview": None,
+        "lastTestStatus": None, "lastExitCode": None,
+    }
+
+
+def upgrade(work, name, assignments, scaffold, apply):
+    config_path = work / f"{name}.config.json"
+    current = json.loads(config_path.read_text())
+    checkout = work / name
+    if current["name"] != name or Path(current["workdir"]).resolve() != checkout.resolve():
+        raise ValueError("run name or checkout mismatch")
+    if current["sourceRelease"].get("auditAssignmentsRevision") == assignments:
+        raise ValueError("this assignments revision is already installed")
+    run = "-".join(re.sub(r"[^A-Za-z0-9._-]+", "-", current[k]).strip("-")
+                   for k in ("name", "model", "reasoningEffort"))
+    folder = Path(current["stateBaseDir"]) / run
+    state_path = folder / "state.json"
+    original = state_path.read_bytes()
+    state = upgrade_state(json.loads(original))
+    if (folder / "limit-wait.json").exists() or git(checkout, "status", "--porcelain"):
+        raise ValueError("upgrade requires a stopped run with a clean checkout and no pending provider wait")
+    release, base = validate_release(checkout, assignments, scaffold)
+    updated = config_for(name, work, release, assignments, scaffold, base)
+    for key in ("phases", "testCommand", "stopAfterStage", "checks"):
+        current[key] = updated[key]
+    current["sourceRelease"].update(updated["sourceRelease"])
+    files = {config_path: json.dumps(current, indent=2) + "\n"}
+    for template in TEMPLATES.glob("*.md"):
+        if template.name not in {"AGENTS.md", "spec.md"}:
+            files[work / f"{name}.{template.name}"] = template.read_text()
+    files[state_path] = json.dumps(state, indent=2) + "\n"
+    print(f"{name} will enter {state['activePhase']} at {state['activeStage']} with audit tree {base}")
+    subprocess.run([sys.executable, ROOT / "scripts/rustgm-check.py", "audit", base], cwd=checkout, check=True)
+    if not apply:
+        print("Dry run. No config, state or refs changed.")
+        return
+    if state_path.read_bytes() != original:
+        raise ValueError("run state changed during upgrade")
+    backup = folder / "release-backups" / assignments
+    backup.mkdir(parents=True, exist_ok=False)
+    for path in files:
+        if path.exists():
+            shutil.copy2(path, backup / path.name)
+    git(checkout, "update-ref", f"refs/ralph/audit-base/{assignments}", base)
+    for path, text in files.items():
+        temp = path.with_name(path.name + ".upgrade")
+        with temp.open("x") as out:
+            out.write(text)
+        temp.replace(path)
+    print(f"Upgraded {name}. Saved previous files under {backup}")
 
 
 def install(work, assignments_revision, scaffold_revision):
@@ -83,19 +188,8 @@ def install(work, assignments_revision, scaffold_revision):
         checkout = work / name
         if not checkout.is_dir():
             raise ValueError(f"checkout missing: {checkout}")
-        ancestor = subprocess.run(
-            ["git", "-C", checkout, "merge-base", "--is-ancestor", scaffold_revision, "HEAD"],
-            check=False,
-        )
-        if ancestor.returncode:
-            raise ValueError(f"checkout {checkout} does not descend from the scaffold")
-        parent = subprocess.check_output(
-            ["git", "-C", checkout, "rev-parse", f"{scaffold_revision}^"], text=True,
-        ).strip()
-        if parent != assignments_revision:
-            raise ValueError(f"scaffold parent {parent} does not match the assignment pin")
-        release = json.loads((checkout / "export.json").read_text())
-        config = config_for(name, work, release, assignments_revision, scaffold_revision)
+        release, base = validate_release(checkout, assignments_revision, scaffold_revision)
+        config = config_for(name, work, release, assignments_revision, scaffold_revision, base)
         files[work / f"{name}.config.json"] = json.dumps(config, indent=2) + "\n"
         for template in TEMPLATES.glob("*.md"):
             if template.name not in {"AGENTS.md", "spec.md"}:
@@ -116,5 +210,12 @@ if __name__ == "__main__":
     parser.add_argument("--work", type=Path, default=Path.home() / "work")
     parser.add_argument("--assignments-revision", required=True)
     parser.add_argument("--scaffold-revision", required=True)
+    parser.add_argument("--upgrade", choices=PROFILES, help="prepare a stopped run, dry run by default")
+    parser.add_argument("--apply", action="store_true", help="install the validated upgrade and back up old files")
     args = parser.parse_args()
-    install(args.work.resolve(), args.assignments_revision, args.scaffold_revision)
+    if args.upgrade:
+        upgrade(args.work.resolve(), args.upgrade, args.assignments_revision, args.scaffold_revision, args.apply)
+    elif args.apply:
+        parser.error("--apply requires --upgrade")
+    else:
+        install(args.work.resolve(), args.assignments_revision, args.scaffold_revision)

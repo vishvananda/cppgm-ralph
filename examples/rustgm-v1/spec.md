@@ -1,6 +1,6 @@
 # RustGM V1 implementation specification
 
-Build the RustGM student compiler from PA1 through PA37 for
+Build the RustGM student compiler from PA1 through PA45 for
 x86_64-unknown-linux-gnu. The released assignment handouts, fixtures, and
 expected outputs define the acceptance boundary. Use the included Rust 1.98.0
 Reference for language interpretation and `shared/lowir.md` for the backend
@@ -85,7 +85,17 @@ as the compiler grows.
   library and backend inputs before relying on their results. Follow the
   handouts for PA32–PA36 library and edition acceptance. PA37 requires the
   shipped self-hosting driver, its PA1–PA24 stage-1 ladder, byte-identical
-  stage-2 output, and the shipped negative controls.
+  native objects and linked executables between stages, and the shipped
+  negative controls. Use `make inception PA37_ARTIFACT=lowir` for the text
+  backend. Both graded self-hosting builds use CPPGM `-O3`.
+- Follow the PA38–45 handouts for host tools, procedural macros, unwinding,
+  editions, target features, async and frontend acceptance. Keep all required
+  target code generation checks. Record CPU-dependent execution coverage.
+  Verify the PA43 hosted async tests as well as the text suite.
+- PA45 requires the complete stage 1 ladder, strict byte comparison and
+  negative controls. Run `make all` followed by
+  `make -C pa45 test-self-hosting PA45_ARTIFACT=lowir` for that gate.
+  Ordinary PA45 tests alone cannot establish final acceptance.
 - Maintain a compact `notes/paN.md` with the stage base and last reviewed
   commits, capability groups and owners, decisions, remaining work, and
   reproducible validation evidence. Keep build outputs and large diagnostics
@@ -98,5 +108,12 @@ cohesive capability groups, commit intended changes, and leave a clean
 worktree. An incomplete implementation handoff must preserve prior stages,
 demonstrate current-stage progress, and identify the concrete continuation
 obstacle. An audit traces scope and cross-component interactions and fixes
-known defects before handoff. Ralph runs its own acceptance checks after the
-active provider goal completes.
+known defects before handoff. From PA38 onward, implementation and
+checkpoint turns run earlier text suites and current ordinary checks. Also
+test any earlier capabilities affected by the change. Ralph runs exhaustive
+verification after the audit, including deferred consumer, host-tool,
+runtime and self-hosting checks. Only that verification advances the stage.
+
+When repairing an earlier PA after an export update, use the new fixtures
+and references as the baseline and preserve later implementation work. Ralph
+returns to the saved verification target once the repaired PA is audited.

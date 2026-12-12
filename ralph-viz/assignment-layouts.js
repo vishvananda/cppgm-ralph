@@ -11,7 +11,9 @@
     "Unsafe language", "Intrinsics and atomics", "Crates and metadata", "Foreign interfaces",
     "Compiler/library bindings", "Pinned core bootstrap", "Allocator and alloc bootstrap",
     "Edition and crate build integration", "Upstream crate acceptance", "Std and platform bootstrap",
-    "Reproducible self-hosting",
+    "Reproducible self-hosting", "Host tools and procedural macros", "Derive and attribute macros",
+    "Panic and unwinding", "Edition and attribute closure", "Target-specific closure",
+    "Async lowering", "Async ownership", "Frontend acceptance",
   ];
   const layouts = Object.freeze({
     v2: Object.freeze({
@@ -55,7 +57,7 @@
       id: "rustgm",
       shortLabel: "RustGM",
       label: "RustGM assignment order",
-      description: "Rust student compiler from source and tokens through reproducible self-hosting",
+      description: "Rust student compiler from source and tokens through complete self-hosting at PA45",
       stageCount: rustgmTitles.length,
       requiredStageCount: rustgmTitles.length,
     }),

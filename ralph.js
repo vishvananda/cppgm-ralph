@@ -584,6 +584,33 @@ async function main() {
       log(`Git status: ${previewText(gitStatus.output)}`);
     }
 
+    // A full verification can uncover a prerequisite that was deliberately
+    // deferred during implementation, or changed in an assignments release.
+    // Only switch at a clean boundary. Keep the failed verification in the log
+    // and give the repair its own progress baseline and checkpoint history.
+    const repairStage = normalizeStageName(testStatus.failingStage);
+    if (phase.repairEarlierStages && !isSliceDriverMode() && !resumedTurnContext &&
+        !activeSafetyStopRecovery && gitStatus.clean && repairStage &&
+        TEST_STAGE_NAMES.includes(repairStage) &&
+        stageNumber(repairStage) < stageNumber(phaseStatus.stage) &&
+        phaseStatus.failedRequiredChecks.length === 1 &&
+        phaseStatus.failedRequiredChecks[0] === phaseStatus.primaryCheck) {
+      await appendRalphEventRecord(buildRalphPhaseStatusEventRecord({
+        phaseStatus, agentProfile, threadId: activeThreadId ?? state.threadId ?? null,
+        turnNumber, action: "repair-required",
+      }));
+      Object.assign(state, {
+        pendingVerification: phaseStatus.stage, activeStage: repairStage, activePhase: CONFIG.phases[0].name,
+        activeSubset: null, activeTurn: null, phaseAttempted: false, pendingCheckpoint: null,
+        checkpointReview: null, lastTestStatus: null, lastExitCode: 1, turnsCompleted: turnNumber,
+        updatedAt: new Date().toISOString(),
+      });
+      await saveState(state);
+      log(`Repairing ${repairStage} before repeating ${phase.name} for ${state.pendingVerification}.`);
+      if (await consumeStopAfterTurnRequest()) return;
+      continue;
+    }
+
     if (
       phaseStatus.allRequiredPassed &&
       gitStatus.clean &&
@@ -632,6 +659,7 @@ async function main() {
         })) {
           phaseCheckReuse = buildPhaseCheckReuse(phaseStatus, checkpointPhase);
           await saveState({
+            pendingVerification: state.pendingVerification,
             threadId,
             threadAgent: activeThreadProfile,
             eventLogPath: buildEventLogPath(threadId),
@@ -664,6 +692,7 @@ async function main() {
           continue;
         }
         await saveState({
+          pendingVerification: state.pendingVerification,
           threadId,
           threadAgent: activeThreadProfile,
           eventLogPath: buildEventLogPath(threadId),
@@ -699,6 +728,7 @@ async function main() {
       if (returnPhase && !phasePrimaryCheckPassed(phaseStatus)) {
         const checkpointReview = markCheckpointReviewed(state.checkpointReview);
         await saveState({
+          pendingVerification: state.pendingVerification,
           threadId,
           threadAgent: activeThreadProfile,
           eventLogPath: buildEventLogPath(threadId),
@@ -731,8 +761,24 @@ async function main() {
       }
       const nextPhase = getNextPhase(phase, state);
       if (nextPhase) {
+        if (nextPhase.repairEarlierStages && state.pendingVerification) {
+          const target = state.pendingVerification;
+          if (!TEST_STAGE_NAMES.includes(target) || stageNumber(target) <= stageNumber(phaseStatus.stage)) {
+            throw new Error(`Cannot resume verification of ${target} after repairing ${phaseStatus.stage}`);
+          }
+          Object.assign(state, {
+            pendingVerification: null, activeStage: target, activePhase: nextPhase.name,
+            activeSubset: null, activeTurn: null, phaseAttempted: false, pendingCheckpoint: null,
+            checkpointReview: null, lastTestStatus: testStatus, lastExitCode: 0, turnsCompleted: turnNumber,
+            updatedAt: new Date().toISOString(),
+          });
+          await saveState(state);
+          log(`Repaired ${phaseStatus.stage}. Resuming ${nextPhase.name} for ${target}.`);
+          continue;
+        }
         phaseCheckReuse = buildPhaseCheckReuse(phaseStatus, nextPhase);
         await saveState({
+          pendingVerification: state.pendingVerification,
           threadId,
           threadAgent: activeThreadProfile,
           eventLogPath: buildEventLogPath(threadId),
@@ -769,6 +815,7 @@ async function main() {
           nextTarget.stage !== completedStage;
         const firstPhase = CONFIG.phases[0];
         await saveState({
+          pendingVerification: state.pendingVerification,
           threadId,
           threadAgent: activeThreadProfile,
           eventLogPath: buildEventLogPath(threadId),
@@ -807,6 +854,7 @@ async function main() {
       }
 
       await saveState({
+        pendingVerification: state.pendingVerification,
         threadId,
         threadAgent: activeThreadProfile,
         eventLogPath: buildEventLogPath(threadId),
@@ -939,6 +987,7 @@ async function main() {
     }
 
     const preTurnState = {
+      pendingVerification: state.pendingVerification,
       threadId: activeThreadId,
       threadAgent: activeThreadProfile,
       eventLogPath: buildEventLogPath(activeThreadId),
@@ -1358,6 +1407,7 @@ async function main() {
 
     const phaseAttemptedAfterTurn = cleanupOnlyTurn ? state.phaseAttempted === true : true;
     await saveState({
+      pendingVerification: state.pendingVerification,
       threadId: activeThreadId,
       threadAgent: activeThreadProfile,
       eventLogPath: buildEventLogPath(activeThreadId),
@@ -9163,6 +9213,7 @@ async function loadState() {
         parsed.lastTestStatus && typeof parsed.lastTestStatus === "object"
           ? parsed.lastTestStatus
           : null,
+      pendingVerification: normalizeStageName(parsed.pendingVerification),
       activeStage: normalizeStageName(parsed.activeStage),
       activeSubset: normalizeTestSubset(parsed.activeSubset),
       activePhase: typeof parsed.activePhase === "string" ? parsed.activePhase : null,
@@ -9808,6 +9859,7 @@ function normalizePhaseDefinition(phase, checks) {
     goalTemplates: normalizeStageTemplateMap(phase.goalTemplates, `phases.${name}.goalTemplates`),
     checks: normalizedChecks,
     runWhenChecksPass: parseBoolean(phase.runWhenChecksPass, false),
+    repairEarlierStages: parseBoolean(phase.repairEarlierStages, false),
     runOnFirstSubsetOnly: parseBoolean(phase.runOnFirstSubsetOnly, false),
     runOnLastSubsetOnly: parseBoolean(phase.runOnLastSubsetOnly, false),
     checkpointOnRequiredChecks: parseBoolean(phase.checkpointOnRequiredChecks, false),

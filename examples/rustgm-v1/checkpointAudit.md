@@ -8,6 +8,9 @@ or missed interactions, verify the work applies beyond the exact fixtures, and
 fix defects in the checkpoint's implemented scope. Record the reviewed commit,
 decisions, validation and remaining capability groups in the stage notes.
 Verify the evidence for any reference correction against the pinned export.
+From PA38 onward run the configured prior text checks, current ordinary
+suite and focused checks for earlier functionality affected by edits.
+Ralph verifies all deferred checks before advancing the assignment.
 
 {{modelValidation}}
 

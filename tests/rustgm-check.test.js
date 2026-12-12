@@ -79,3 +79,107 @@ test("RustGM allows content corrections to pinned reference sidecars", t => {
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout), sidecars.map(name => `pa13/tests/${name}`).sort());
 });
+
+function verificationFixture(t) {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "ralph-rustgm-verification-"));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const write = (file, content) => fs.writeFileSync(path.join(cwd, file), content);
+  const cases = {};
+  const stages = {};
+  for (let id = 1; id <= 45; ++id) {
+    const pa = "pa" + id;
+    const full = ({
+      32: ["consumers"], 33: ["consumers"], 34: ["text", "driver"], 35: ["consumers"],
+      36: ["consumers"], 37: ["self-hosting"], 38: ["host-tools"], 39: ["host-tools"],
+      40: ["text", "native"], 41: ["text", "native"], 42: ["text", "targets", "hosted"],
+      43: ["text", "hosted"], 44: ["text", "hosted", "source-transport"],
+      45: ["text", "hosted", "self-hosting"],
+    })[id] ?? ["text"];
+    cases[pa] = id === 38 ? 46 : 2;
+    const gates = Object.fromEntries(full.map(key => [key, { count: id === 38 ? 49 : 2 }]));
+    stages[pa] = { full, ordinary: full.filter(g => g !== "self-hosting"), gates };
+  }
+  const driver = "scripts/verify_assignment.py";
+  write("export.json", JSON.stringify({ cases, source_commit: "export", verification: { schema: 1, driver, stages } }));
+  write("Makefile", "all:\n\t@true\n");
+  fs.mkdirSync(path.join(cwd, "scripts"));
+  fs.mkdirSync(path.join(cwd, "obj/student/release"), { recursive: true });
+  write("obj/student/release/rustgm", "seed");
+  write(driver, `import hashlib,json,sys,os
+from pathlib import Path
+args=sys.argv
+def arg(key):return args[args.index("--"+key)+1]
+stage=args[1]
+mode=arg("mode")
+assert arg("artifact")=="lowir"
+bad=os.environ.get("BAD","")
+plan=json.loads(Path("export.json").read_text())["verification"]["stages"][stage]
+full=plan["full"]
+gates=[arg("gate")] if "--gate" in args else plan[mode]
+seed=hashlib.sha256(Path(arg("app")).read_bytes()).hexdigest()
+rows=[]
+for gate in gates:
+ with open("calls","a") as f:print(stage,gate,mode,file=f)
+ failed=bad in (gate,stage)
+ row=dict(gate=gate,status=int(failed),passed=not failed,failures=[],count=plan["gates"][gate]["count"],scope="filtered" if bad=="filtered" else "full")
+ if failed and gate in ("text","host-tools"):row["failures"]=[{"case":"first","errors":["mismatch"]}]
+ if gate=="self-hosting":
+  row["stages"]=dict(stage=stage,passed=True,stage0_sha256=seed,artifact="lowir",optimization=3,
+   stage1={"reused":True},stage2={"reused":True},ladder=dict(passed=True,through=23 if bad=="short" else 24),
+   full_ladder=dict(passed=True,total=62),comparison=dict(bringup_records=0,outputs={"object":{"sha256":"o"}},linked_compiler={"sha256":"l"}),
+   negative_controls=dict(perturbed_stage2_rejected=True,bringup_record_rejected=bad!="controls"))
+ rows.append(row)
+ok=all(r["passed"] for r in rows)
+report=dict(schema=1,mode=mode,stage=stage,required=full,selected=gates,deferred=[g for g in full if g not in gates],
+ source_commit="export",app=arg("app"),app_sha256="old" if bad=="stale" else seed,passed=ok,evidence="test",
+ gates=rows[:-1] if bad=="missing" else rows,exit_status=int(not ok),accepted=ok and mode=="full" and bad!="partial")
+Path(arg("json-out")).write_text(json.dumps(report))
+sys.exit(int(not ok))
+`);
+  return (mode, stage, bad = "") => {
+    write("calls", "");
+    const result = spawnSync("python3", [adapter, mode, stage], { cwd, encoding: "utf8",
+      env: { ...process.env, BAD: bad } });
+    return { code: result.status, output: result.stdout + result.stderr,
+      calls: fs.readFileSync(path.join(cwd, "calls"), "utf8") };
+  };
+}
+
+test("RustGM prior at PA45 exercises every earlier text suite and explicitly defers heavy checks", t => {
+  const run = verificationFixture(t);
+  const quick = run("prior", "pa45");
+  assert.equal(quick.code, 0, quick.output);
+  assert.equal(quick.calls.trim().split("\n").length, 37);
+  assert.doesNotMatch(quick.calls, /consumers|hosted|self-hosting|host-tools|driver|native|pa45/);
+  assert.match(quick.calls, /pa34 text progress/);
+  assert.match(quick.calls, /pa44 text progress/);
+  assert.doesNotMatch(quick.output, /ALL TESTS PASSED SUCCESSFULLY/);
+  assert.match(quick.output, /Deferred to verification/);
+  const full = run("through", "pa45");
+  assert.equal(full.code, 0, full.output);
+  assert.match(full.calls, /pa37 self-hosting full/);
+  assert.match(full.calls, /pa43 hosted full/);
+  assert.match(full.calls, /pa44 source-transport full/);
+  assert.match(full.calls, /pa45 self-hosting full/);
+});
+
+test("RustGM uses gate counts, keeps partial progress and rejects stale or incomplete evidence", t => {
+  const run = verificationFixture(t);
+  assert.match(run("progress", "pa38", "host-tools").output, /FAIL \(48\/49\)/);
+  assert.match(run("stage", "pa43", "hosted").output, /FAIL \(2\/3\)/);
+  assert.match(run("stage", "pa32", "consumers").output, /FAIL \(2\/3\)/);
+  for (const bad of ["stale", "filtered", "missing", "partial"]) {
+    assert.equal(run("stage", "pa39", bad).code, 1, bad);
+  }
+  assert.equal(run("stage", "pa37", "short").code, 1);
+  assert.equal(run("stage", "pa45", "controls").code, 1);
+  const ordinary = run("progress", "pa45");
+  assert.equal(ordinary.code, 0, ordinary.output);
+  assert.doesNotMatch(ordinary.calls, /self-hosting/);
+  assert.match(ordinary.output, /deferred to full verification: self-hosting/);
+  assert.match(run("stage", "pa45").output, /stage2 reused/);
+  const scan = run("scan", "pa3", "pa1");
+  assert.equal(scan.code, 1);
+  assert.match(scan.output, /5 \/ 6 TESTS PASSED/);
+  assert.doesNotMatch(run("through", "pa3", "pa1").calls, /pa2/);
+});
