@@ -262,7 +262,34 @@ def editable_references(base, changed):
     return editable
 
 
-def audit(base):
+def format_sources(check):
+    # Use exactly the size audit's inventory, including files outside Cargo's
+    # module graph. Avoid following #[path] references into student fixtures.
+    root = Path("src")
+    files = sorted(path for path in root.rglob("*.rs") if path.is_file())
+    if not files or root.is_symlink() or any(path.is_symlink() for path in files):
+        raise ValueError("expected regular Rust compiler sources under src/")
+    config = RALPH_ROOT / "examples/rustgm-v1/rustfmt.toml"
+    command = ["rustup", "run", "1.98.0", "rustfmt", "--config-path", config,
+               "--config", "skip_children=true", "--color", "never"]
+    verify = [*command, "--check", "--files-with-diff", *files]
+    if check:
+        if subprocess.call(verify) != 0:
+            print(f"RustGM formatting failed. Run python3 {Path(__file__).resolve()} fmt and review the diff.")
+            return 1
+    else:
+        # A first pass can expose a second formatting change in nested code.
+        for attempt in range(2):
+            subprocess.run([*command, *files], check=True)
+            if subprocess.call(verify, stdout=None if attempt else subprocess.DEVNULL) == 0:
+                break
+        else:
+            raise ValueError("rustfmt did not converge, review the reported files")
+    print(f"RustGM formatting passed for {len(files)} files (Rust 1.98.0, edition 2024)", flush=True)
+    return 0
+
+
+def audit(base, *, rustfmt=False, paths_only=False):
     tracked = subprocess.check_output(["git", "diff", "--name-only", "-z", "--no-renames", base, "--"])
     untracked = subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard", "-z"])
     allowed = {"Cargo.toml", "Cargo.lock"}
@@ -275,10 +302,13 @@ def audit(base):
     if not protected:
         detail = f", including {len(references)} existing reference sidecars" if references else ""
         print(f"RustGM path audit passed ({len(changed)} files compared with {base}{detail})", flush=True)
+    if paths_only or protected:
+        return int(bool(protected))
+    if rustfmt and format_sources(check=True):
+        return 1
     if not AUDIT_PYTHON.is_file():
         raise ValueError(f"size audit environment missing; run {sys.executable} {__file__} setup-audit")
-    size_status = subprocess.call([AUDIT_PYTHON, SIZE_AUDIT, "--student-sizes"])
-    return int(bool(protected) or size_status != 0)
+    return subprocess.call([AUDIT_PYTHON, SIZE_AUDIT, "--student-sizes"])
 
 
 def setup_audit():
@@ -296,12 +326,19 @@ def main():
     subcommands = parser.add_subparsers(dest="command", required=True)
     for command in ("stage", "through", "progress", "prior", "scan"):
         subcommands.add_parser(command).add_argument("stage")
-    subcommands.add_parser("audit").add_argument("base")
+    audit_parser = subcommands.add_parser("audit")
+    audit_parser.add_argument("base")
+    flags = audit_parser.add_mutually_exclusive_group()
+    flags.add_argument("--rustfmt", action="store_true", help="require pinned formatting before counting lines")
+    flags.add_argument("--paths-only", action="store_true", help="validate release integration before migration")
+    subcommands.add_parser("fmt").add_argument("--check", action="store_true")
     subcommands.add_parser("setup-audit")
     args = parser.parse_args()
     try:
         if args.command == "audit":
-            return audit(args.base)
+            return audit(args.base, rustfmt=args.rustfmt, paths_only=args.paths_only)
+        if args.command == "fmt":
+            return format_sources(check=args.check)
         if args.command == "setup-audit":
             return setup_audit()
         if not re.fullmatch(r"pa(?:[1-9]|[1-9][0-9])", args.stage):

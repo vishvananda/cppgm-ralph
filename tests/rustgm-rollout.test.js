@@ -20,7 +20,7 @@ test("RustGM upgrade requalifies the last completed stage with fresh progress", 
     lastTestStatus: { passingThrough: "pa37", allTestsPassed: true } };
   const completed = upgrade(past);
   assert.equal(completed.activeStage, "pa37");
-  assert.equal(completed.activePhase, "verify");
+  assert.equal(completed.activePhase, "format");
   assert.equal(completed.lastTestStatus, null);
   assert.equal(completed.turnsCompleted, 325);
   assert.equal(completed.threadId, "prior");
@@ -37,6 +37,8 @@ test("RustGM requalification repairs only broken stages and resumes verification
     {"source_commit": "src", "backend_lock_sha256": "pin"}, "export", "scaffold")))`, work));
   assert.equal(config.stopAfterStage, "pa45");
   assert.equal(config.sourceRelease.requiredThrough, "pa45");
+  assert.match(config.checks.fileAudit.command, /audit scaffold --rustfmt$/);
+  assert.ok(config.phases.every(phase => phase.checks.includes("fileAudit")));
   const cwd = config.workdir;
   const file = name => path.join(work, name);
   for (let i = 1; i <= 4; ++i) {
@@ -53,7 +55,7 @@ test("RustGM requalification repairs only broken stages and resumes verification
   const stateDir = path.join(config.stateBaseDir, "v1sol-fake-xhigh");
   fs.mkdirSync(stateDir, { recursive: true });
   const statePath = path.join(stateDir, "state.json");
-  fs.writeFileSync(statePath, JSON.stringify({ activeStage: "pa3", activePhase: "verify", turnsCompleted: 3 }));
+  fs.writeFileSync(statePath, JSON.stringify({ activeStage: "pa3", activePhase: "format", turnsCompleted: 3 }));
   const state = () => JSON.parse(fs.readFileSync(statePath));
   const check = file("check.sh");
   fs.writeFileSync(check, `#!/bin/bash

@@ -37,7 +37,7 @@ def config_for(name, work, release, assignments_revision, scaffold_revision, aud
             "priorChecks": {"command": f"{check} prior {{{{testStage}}}}", "required": True},
             "stageTests": {"command": progress, "kind": "test",
                            "primary": True, "required": False},
-            "fileAudit": {"command": f"{check} audit {audit_base or scaffold_revision}", "required": True},
+            "fileAudit": {"command": f"{check} audit {audit_base or scaffold_revision} --rustfmt", "required": True},
             "stageProgress": {"command": "ralph:current-stage-progress stageTests {{testStage}}",
                               "required": True, "dependsOn": ["priorChecks"]},
             "stageProgressPreserved": {
@@ -53,6 +53,7 @@ def config_for(name, work, release, assignments_revision, scaffold_revision, aud
              "returnPhaseOnIncompletePrimary": "implement",
              "checks": ["priorChecks", "stageTests", "fileAudit", "stageProgressPreserved"]},
             {"name": "audit", "runWhenChecksPass": True, "checks": ["fileAudit"]},
+            {"name": "format", "checkpointOnly": True, "checks": ["fileAudit"]},
             {"name": "verify", "repairEarlierStages": True, "checks": ["fileAudit", "tests"]},
         ],
         "loopGoalsEnabled": True, "freshThreadPerTurn": True, "eventLogScope": "run",
@@ -129,7 +130,7 @@ def upgrade_state(state):
     if not 0 <= previous <= 45:
         raise ValueError("previous milestone outside the new course")
     return {
-        **state, "activeStage": f"pa{max(1, previous)}", "activePhase": "verify" if previous else "implement",
+        **state, "activeStage": f"pa{max(1, previous)}", "activePhase": "format" if previous else "implement",
         "phaseAttempted": False, "pendingCheckpoint": None, "checkpointReview": None,
         "lastTestStatus": None, "lastExitCode": None,
     }
@@ -162,7 +163,7 @@ def upgrade(work, name, assignments, scaffold, apply):
             files[work / f"{name}.{template.name}"] = template.read_text()
     files[state_path] = json.dumps(state, indent=2) + "\n"
     print(f"{name} will enter {state['activePhase']} at {state['activeStage']} with audit tree {base}")
-    subprocess.run([sys.executable, ROOT / "scripts/rustgm-check.py", "audit", base], cwd=checkout, check=True)
+    subprocess.run([sys.executable, ROOT / "scripts/rustgm-check.py", "audit", base, "--paths-only"], cwd=checkout, check=True)
     if not apply:
         print("Dry run. No config, state or refs changed.")
         return

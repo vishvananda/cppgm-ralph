@@ -183,3 +183,35 @@ test("RustGM uses gate counts, keeps partial progress and rejects stale or incom
   assert.match(scan.output, /5 \/ 6 TESTS PASSED/);
   assert.doesNotMatch(run("through", "pa3", "pa1").calls, /pa2/);
 });
+
+test("RustGM requires pinned rustfmt on all compiler sources before sizing and leaves fixtures alone", t => {
+  if (spawnSync("rustup", ["which", "--toolchain", "1.98.0", "rustfmt"]).status !== 0) {
+    t.skip("RustGM pinned toolchain unavailable");
+    return;
+  }
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "ralph-rustgm-fmt-"));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const file = name => path.join(cwd, name);
+  const run = (...args) => spawnSync("python3", [adapter, ...args], { cwd, encoding: "utf8" });
+  fs.mkdirSync(file("src"));
+  fs.mkdirSync(file("student.tests"));
+  const packed = "fn packed(){let n=42;}\n";
+  fs.writeFileSync(file("student.tests/fixture.rs"), packed);
+  fs.writeFileSync(file("src/main.rs"), '#[path = "../student.tests/fixture.rs"]\nmod test;\nfn main() {}\n');
+  fs.writeFileSync(file("src/unreferenced.rs"), packed);
+  fs.writeFileSync(file("rustfmt.toml"), "hard_tabs = true\n");
+  for (const args of [["init", "-q"], ["add", "."],
+    ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "test"]]) {
+    assert.equal(spawnSync("git", args, { cwd }).status, 0);
+  }
+  const failed = run("audit", "HEAD", "--rustfmt");
+  assert.equal(failed.status, 1, failed.stderr);
+  assert.match(failed.stdout, /unreferenced\.rs/);
+  assert.doesNotMatch(failed.stdout, /source size audit/);
+  assert.equal(fs.readFileSync(file("src/unreferenced.rs"), "utf8"), packed);
+  const formatted = run("fmt");
+  assert.equal(formatted.status, 0, formatted.stderr);
+  assert.equal(fs.readFileSync(file("src/unreferenced.rs"), "utf8"), "fn packed() {\n    let n = 42;\n}\n");
+  assert.equal(fs.readFileSync(file("student.tests/fixture.rs"), "utf8"), packed);
+  assert.equal(run("fmt", "--check").status, 0);
+});

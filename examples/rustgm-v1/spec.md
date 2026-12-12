@@ -32,6 +32,11 @@ as the compiler grows.
 
 ## Compiler architecture and performance
 
+- Use the pinned Rust 1.98.0 formatter and 2024 style for every Rust
+  file in `src/`. The file audit checks formatting before counting code
+  lines. Run the supplied `rustgm-check.py` with `fmt` to apply the same
+  rules and `fmt --check` to check without editing. Do not use formatting
+  exemptions or packed lines to evade size limits.
 - Keep Rust source within the RustGM audit's code-line limits. Implementation
   files default to 3,000, interface files to 2,400, and model files to 1,800.
   Use `notes/rust-module-roles.json` to record interface and model roles by

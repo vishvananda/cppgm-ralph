@@ -497,7 +497,13 @@ setup-reference` and `make test-upstream` in each checkout. The protected-path
 audit allows student source, Cargo metadata, stage notes, personal fixtures
 and edits to existing reference sidecars. Document each correction with a
 reduction, applicable rule, pinned revision and validation. The same check
-applies [RustGM source size limits](examples/rustgm-v1/spec.md) to `src/`.
+requires Rust 1.98.0 rustfmt with 2024 style before applying
+[RustGM source size limits](examples/rustgm-v1/spec.md). It enumerates the
+same `src/**/*.rs` files as the size audit, including unreferenced modules.
+The adapter supplies [the formatting configuration](examples/rustgm-v1/rustfmt.toml)
+and leaves fixtures outside `src/` alone. In the checkout, run
+`python3 /path/to/cppgm-ralph/scripts/rustgm-check.py fmt` to format or
+add `--check` for a read-only check. The phase checks never reformat files.
 For an existing installation run `python3 scripts/rustgm-check.py setup-audit`
 from the Ralph repository if the audit environment is missing.
 
@@ -549,13 +555,15 @@ fixtures. Ralph keeps its bounded evidence under `obj/ralph-verification`.
    ```
 
 3. Repeat with `--apply` to install. The command checks the pins and
-   runs the protected-file and size audit against the scaffold tree. It
+   checks protected paths against the scaffold tree. It
    keeps the tree under `refs/ralph/audit-base/<assignments SHA>`, updates
    `checks.fileAudit.command` and the release pins together, and backs up
    the prior config, templates and state in the run's
    `release-backups/<assignments SHA>`. It preserves provider and resource
    settings, turn counts and event logs. The new baseline discards stale
-   checkpoints and rechecks the last completed PA before normal progression.
+   checkpoints. A one-time `format` phase requires formatting and size
+   compliance before rechecking the last completed PA. It costs no provider
+   turn when the checks already pass.
 4. Start the existing config normally with fresh checks. Do not reuse the
    last check record or resume an old provider goal across releases.
    Verify the new audit tree in the first log. Repeat per worker.
