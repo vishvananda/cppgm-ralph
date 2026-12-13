@@ -57,6 +57,7 @@ import { interruptedCodexAuthentication, isCodexAuthenticationError } from "./co
 import { isCodexProviderInterruption, normalizeCodexProviderInterruption } from "./codex-provider-recovery.js";
 import { isSafetyStop } from "./provider-safety-stop.js";
 import { runCodexGoalHost } from "./codex-goal-host.js";
+import { ClaudeGoalFeedback, claudeGoalRejectionReason } from "./claude-goal-compaction.js";
 import { createClaudeResponseWatchdog } from "./claude-response-watchdog.js";
 import { UnrealAgentEventConverter } from "./unreal-agent-events.js";
 import { StrandsAgentEventConverter } from "./strands-agent-events.js";
@@ -184,6 +185,7 @@ const DEFAULT_CONFIG = {
   claudePath: "claude",
   claudeDefaultModel: "claude-fable-5",
   claudeCompactOnIncompleteGoal: true,
+  claudeGoalCompactionWindowMs: 10 * 60_000,
   agyPath: "agy",
   antigravityPython: "python3",
   antigravityScriptPath: path.join(RALPH_DIR, "scripts", "antigravity-turn.py"),
@@ -313,6 +315,7 @@ function buildThreadOptions(agentProfile) {
       ? { additionalDirectories: CONFIG.additionalDirectories }
       : {}),
     claudeCompactOnIncompleteGoal: CONFIG.claudeCompactOnIncompleteGoal,
+    claudeGoalCompactionWindowMs: CONFIG.claudeGoalCompactionWindowMs,
   };
 }
 
@@ -6379,13 +6382,14 @@ class ClaudeThread {
       started: false,
       pendingToolUses: new Map(),
       latestGoalStatus: null,
+      goalFeedback: new ClaudeGoalFeedback(this.threadOptions.claudeGoalCompactionWindowMs),
       lastAssistantStopReason: null,
     };
     let attemptInput = message;
-    let attemptSystemPrompt = appendSystemPrompt;
     let limitRetries = 0;
     let incompleteGoalRetries = 0;
     while (true) {
+      const attemptSystemPrompt = shared.goalFeedback.withFeedback(appendSystemPrompt);
       const attempt = yield* this.runAttempt(attemptInput, attemptSystemPrompt, turnOptions, shared);
       if (attempt.goalCompactionRequested) {
         incompleteGoalRetries += 1;
@@ -6412,7 +6416,7 @@ class ClaudeThread {
         };
         const reason = attempt.goalStatus?.reason ?? "";
         log(
-          `Claude stop hook found the loop goal incomplete; compacting session ${this._id} ` +
+          `Claude stop hook rejected two responses ${attempt.rejectionIntervalMs}ms apart; compacting session ${this._id} ` +
             `before continuing (attempt ${incompleteGoalRetries}/${CLAUDE_INCOMPLETE_GOAL_RETRY_MAX})`,
         );
         yield {
@@ -6420,6 +6424,7 @@ class ClaudeThread {
           thread_id: this._id,
           trigger: "incomplete_goal",
           attempt: incompleteGoalRetries,
+          rejection_interval_ms: attempt.rejectionIntervalMs,
           reason,
         };
 
@@ -6463,8 +6468,8 @@ class ClaudeThread {
         }
 
         shared.latestGoalStatus = null;
+        shared.goalFeedback.resetWindow();
         attemptInput = goalCommand;
-        attemptSystemPrompt = appendSystemPrompt;
         continue;
       }
       if (attempt.goalIncomplete) {
@@ -6494,7 +6499,6 @@ class ClaudeThread {
           "Ralph observed that your active /goal was still incomplete when you ended your response. " +
           "Continue the same Ralph loop goal from the current repository state. Do not hand control " +
           "back until the required exit criteria pass or you are blocked by an external condition.";
-        attemptSystemPrompt = appendSystemPrompt;
         continue;
       }
       if (!attempt.limitMessage) {
@@ -6547,7 +6551,6 @@ class ClaudeThread {
         attemptInput =
           "Ralph paused this session because the Claude usage limit was hit. " +
           "The limit window has passed; continue the active goal from where you left off.";
-        attemptSystemPrompt = appendSystemPrompt;
       }
     }
   }
@@ -6602,7 +6605,14 @@ class ClaudeThread {
         // the limit window to pass and resumes the same session.
         return { limitMessage, rateLimitInfo };
       }
-      if (event.type === "assistant" && event.message?.model !== "<synthetic>") {
+      if (event.type === "system" && event.subtype === "compact_boundary" && !event.parent_tool_use_id) {
+        shared.goalFeedback.resetWindow();
+        sawModelActivity = false;
+      }
+      if (event.type === "assistant" && !event.parent_tool_use_id && event.message?.model !== "<synthetic>") {
+        // A native retry can succeed without a new goal_status attachment.
+        // The prior rejection applies only to the response that it graded.
+        shared.latestGoalStatus = null;
         sawModelActivity = true;
       }
       if (event.type === "assistant" && !event.parent_tool_use_id) {
@@ -6653,7 +6663,7 @@ class ClaudeThread {
         yield { type: "thread.started", thread_id: sessionId };
         yield { type: "turn.started", thread_id: sessionId };
       }
-      const stopHookFeedback = claudeStopHookFeedback(event);
+      const stopHookFeedback = !event.parent_tool_use_id && claudeStopHookFeedback(event);
       if (stopHookFeedback) {
         // Claude 2.1.206 writes the authoritative goal_status attachment only
         // to the session transcript. Its live stream carries this injected
@@ -6675,26 +6685,32 @@ class ClaudeThread {
       ) {
         return { limitMessage: null, rateLimitInfo, goalIncomplete: true, goalStatus: shared.latestGoalStatus };
       }
-      const shouldCompactIncompleteGoal =
-        this.threadOptions.claudeCompactOnIncompleteGoal &&
+      const rejectedStop =
         Boolean(turnOptions.goal?.objective) &&
-        this._id &&
+        !event.parent_tool_use_id &&
         sawModelActivity &&
         shared.lastAssistantStopReason !== "refusal" &&
         (Boolean(stopHookFeedback) || (
           event.type === "attachment" &&
           event.attachment?.type === "goal_status" &&
+          !event.attachment.sentinel &&
           event.attachment.met === false
         ));
       yield* translateClaudeEvent(event, shared);
-      if (shouldCompactIncompleteGoal) {
-        // Installing `/goal` emits an initial incomplete sentinel before the
-        // model runs. Only a later verdict after real model activity is a
-        // rejected Stop-hook attempt that should trigger compaction.
+      if (rejectedStop) {
+        // Some CLIs emit both injected feedback and a goal_status attachment
+        // for one stop. Require another root response before counting again.
+        sawModelActivity = false;
+        const rejectionIntervalMs = shared.goalFeedback.record(shared.latestGoalStatus.reason);
+        if (!this.threadOptions.claudeCompactOnIncompleteGoal || !this._id || rejectionIntervalMs === null) {
+          log("Claude stop hook rejected the response; allowing Claude to continue with the feedback.");
+          continue;
+        }
         return {
           limitMessage: null,
           rateLimitInfo,
           goalCompactionRequested: true,
+          rejectionIntervalMs,
           goalStatus: shared.latestGoalStatus,
         };
       }
@@ -6724,12 +6740,7 @@ function claudeStopHookFeedback(event) {
   if (!text) {
     return null;
   }
-  const separator = text.lastIndexOf("]: ");
-  return {
-    reason: separator >= 0
-      ? text.slice(separator + 3).trim()
-      : "Claude Stop hook rejected the turn because the loop goal is incomplete.",
-  };
+  return { reason: claudeGoalRejectionReason(text) };
 }
 
 function claudeUsageLimitMessage(event) {
@@ -8174,6 +8185,10 @@ async function loadConfig() {
       process.env.RALPH_CLAUDE_COMPACT_ON_INCOMPLETE_GOAL ??
         fileConfig.claudeCompactOnIncompleteGoal,
       DEFAULT_CONFIG.claudeCompactOnIncompleteGoal,
+    ),
+    claudeGoalCompactionWindowMs: parsePositiveInt(
+      process.env.RALPH_CLAUDE_GOAL_COMPACTION_WINDOW_MS ?? fileConfig.claudeGoalCompactionWindowMs,
+      DEFAULT_CONFIG.claudeGoalCompactionWindowMs,
     ),
     antigravityPython:
       process.env.RALPH_ANTIGRAVITY_PYTHON ??

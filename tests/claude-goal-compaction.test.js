@@ -6,10 +6,24 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { ClaudeGoalFeedback } from "../claude-goal-compaction.js";
 
 const REPO_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
-test("an incomplete Claude goal compacts at a verified boundary before continuing", async (t) => {
+test("a rejection outside the window starts a new pair and a boundary resets the clock", () => {
+  const feedback = new ClaudeGoalFeedback(600_000);
+  assert.equal(feedback.record("first", 0), null);
+  assert.equal(feedback.record("second", 600_001), null);
+  assert.equal(feedback.record("third", 1_200_001), 600_000);
+  feedback.resetWindow();
+  assert.equal(feedback.record("third", 1_200_002), null);
+  const prompt = feedback.withFeedback("original");
+  assert.doesNotMatch(prompt, /"first"/);
+  assert.match(prompt, /"second"/);
+  assert.equal(prompt.match(/"third"/g).length, 1);
+});
+
+async function runClaudeGoal(t, scenario, config = {}) {
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), "ralph-claude-compact-test-"));
   t.after(async () => {
     await fsp.rm(root, { recursive: true, force: true });
@@ -40,6 +54,7 @@ test("an incomplete Claude goal compacts at a verified boundary before continuin
   await fsp.writeFile(
     fakeClaudePath,
     fakeClaudeSource({
+      scenario,
       tracePath,
       passMarker,
       compactMarker,
@@ -70,11 +85,11 @@ test("an incomplete Claude goal compacts at a verified boundary before continuin
       stateBaseDir,
       testCommand: checkPath,
       claudePath: fakeClaudePath,
-      claudeCompactOnIncompleteGoal: true,
       loopGoalsEnabled: true,
       maxTurns: 2,
       resourceLimits: false,
       sessionIsolation: false,
+      ...config,
     }, null, 2)}\n`,
   );
 
@@ -95,15 +110,51 @@ test("an incomplete Claude goal compacts at a verified boundary before continuin
     `Ralph failed\nstdout:\n${run.stdout}\nstderr:\n${run.stderr}`,
   );
 
-  const invocations = readJsonLines(tracePath);
+  assert.equal(fs.existsSync(passMarker), true, "Claude did not finish");
+  return {
+    invocations: readJsonLines(tracePath),
+    eventRecords: readEventRecords(stateBaseDir),
+    continuedAfterStop: fs.existsSync(continuedAfterStopMarker),
+  };
+}
+
+test("one rejection allows a native retry, even with duplicate and subagent events", async (t) => {
+  const { invocations, eventRecords } = await runClaudeGoal(t, "single");
+  assert.deepEqual(invocations.map((entry) => commandKind(entry.input)), ["goal"]);
+  assert.ok(eventRecords.some((record) => record.eventType === "turn.completed"));
+});
+
+test("a CLI that exits on rejection resumes with the feedback without clearing the goal", async (t) => {
+  const { invocations, eventRecords } = await runClaudeGoal(t, "exit");
+  assert.equal(invocations.length, 2);
+  assert.match(invocations[1].input, /active \/goal was still incomplete/);
+  assert.match(invocations[1].prompt, /Required checks still fail/);
+  assert.ok(eventRecords.some((record) => record.eventType === "claude.goal_continue"));
+});
+
+test("disabling compaction allows repeated native retries", async (t) => {
+  const { invocations } = await runClaudeGoal(t, "disabled", { claudeCompactOnIncompleteGoal: false });
+  assert.equal(invocations.length, 1);
+});
+
+test("Claude's own compact boundary separates two rejections", async (t) => {
+  const { invocations } = await runClaudeGoal(t, "auto");
+  assert.equal(invocations.length, 1);
+});
+
+test("two rejected stops compact once at a verified boundary and preserve both reasons", async (t) => {
+  const { invocations, eventRecords, continuedAfterStop } = await runClaudeGoal(t, "pair");
   assert.deepEqual(
-    invocations.slice(0, 4).map((entry) => commandKind(entry.input)),
+    invocations.map((entry) => commandKind(entry.input)),
     ["goal", "goal-clear", "compact", "goal"],
   );
-  assert.equal(fs.existsSync(continuedAfterStopMarker), false, "the stopped Claude process kept running");
-  assert.equal(fs.existsSync(passMarker), true, "the post-compaction continuation did not finish");
+  assert.equal(continuedAfterStop, false, "the stopped Claude process kept running");
+  assert.equal(invocations[3].input, invocations[0].input);
+  assert.ok(invocations[3].prompt.startsWith(invocations[0].prompt));
+  assert.match(invocations[3].prompt, /Required checks still fail/);
+  assert.match(invocations[3].prompt, /Open probes \[n13\]: missing evidence/);
+  assert.doesNotMatch(invocations[3].prompt, /Goal installed|Child feedback/);
 
-  const eventRecords = readEventRecords(stateBaseDir);
   const compactionStarted = eventRecords.filter(
     (record) => record.eventType === "claude.compaction_started",
   );
@@ -111,6 +162,8 @@ test("an incomplete Claude goal compacts at a verified boundary before continuin
     (record) => record.eventType === "claude.compaction_completed",
   );
   assert.equal(compactionStarted.length, 1);
+  assert.equal(compactionStarted[0].event.reason, "Open probes [n13]: missing evidence");
+  assert.ok(compactionStarted[0].event.rejection_interval_ms >= 0);
   assert.equal(compactionCompleted.length, 1);
   assert.equal(compactionCompleted[0].event.boundary_observed, true);
   assert.equal(compactionCompleted[0].turnNumber, compactionStarted[0].turnNumber);
@@ -262,7 +315,9 @@ const input = await new Promise((resolve) => {
   process.stdin.on("data", (chunk) => { value += chunk; });
   process.stdin.on("end", () => resolve(value));
 });
-fs.appendFileSync(paths.tracePath, JSON.stringify({ args: process.argv.slice(2), input }) + "\\n");
+const promptFlag = process.argv.indexOf("--append-system-prompt-file");
+const prompt = promptFlag < 0 ? null : fs.readFileSync(process.platform === "win32" ? process.argv[promptFlag + 1] : 3, "utf8");
+fs.appendFileSync(paths.tracePath, JSON.stringify({ input, prompt }) + "\\n");
 
 const sessionId = "claude-compaction-test-session";
 const emit = (event) => process.stdout.write(JSON.stringify(event) + "\\n");
@@ -306,42 +361,46 @@ emit({
   session_id: sessionId,
   attachment: { type: "goal_status", met: false, sentinel: true, reason: "Goal installed" },
 });
-emit({
-  type: "assistant",
-  session_id: sessionId,
-  request_id: fs.existsSync(paths.compactMarker) ? "request-after" : "request-before",
-  message: {
-    id: fs.existsSync(paths.compactMarker) ? "message-after" : "message-before",
-    model: "fake-model",
-    role: "assistant",
-    stop_reason: "end_turn",
-    usage,
-    content: [{ type: "text", text: fs.existsSync(paths.compactMarker) ? "Completed" : "Stopping early" }],
-  },
+const respond = (id) => emit({
+  type: "assistant", session_id: sessionId,
+  message: { id, model: "fake-model", role: "assistant", stop_reason: "end_turn", usage, content: [{ type: "text", text: id }] },
+});
+const reject = (reason) => emit({
+  type: "user", session_id: sessionId,
+  message: { role: "user", content: "Stop hook feedback:\\n[Fake Ralph goal\\n- tests [pass]: run checks]: " + reason },
 });
 
-if (!fs.existsSync(paths.compactMarker)) {
-  emit({
-    type: "user",
-    session_id: sessionId,
-    message: {
-      role: "user",
-      content: "Stop hook feedback:\\n[Fake Ralph goal]: Required checks still fail",
-    },
-  });
-  setTimeout(() => {
-    fs.writeFileSync(paths.continuedAfterStopMarker, "bad\\n");
-    emit({ type: "assistant", session_id: sessionId, message: { model: "fake-model", usage, content: [] } });
-  }, 250);
-  return;
+if (input.startsWith("/goal ") && !fs.existsSync(paths.compactMarker)) {
+  respond("first");
+  reject("Required checks still fail");
+  if (paths.scenario === "exit") {
+    emit({ type: "result", subtype: "success", session_id: sessionId, usage });
+    return;
+  }
+  emit({ type: "assistant", parent_tool_use_id: "child", message: { model: "fake-model", content: [] } });
+  emit({ type: "user", parent_tool_use_id: "child", message: { content: "Stop hook feedback: Child feedback" } });
+  emit({ type: "assistant", message: { model: "<synthetic>", content: [] } });
+  emit({ type: "attachment", attachment: { type: "goal_status", met: false, reason: "Required checks still fail" } });
+  if (paths.scenario === "auto") emit({ type: "system", subtype: "compact_boundary", session_id: sessionId });
+  if (paths.scenario !== "single") {
+    respond("second");
+    reject("Open probes [n13]: missing evidence");
+  }
+  if (paths.scenario === "pair") {
+    setTimeout(() => fs.writeFileSync(paths.continuedAfterStopMarker, "bad"), 500);
+    return;
+  }
 }
-
+if (fs.existsSync(paths.compactMarker)) {
+  respond("after compact");
+  emit({ type: "attachment", attachment: { type: "goal_status", met: false, reason: "One more check" } });
+}
+respond("finished");
 fs.writeFileSync(paths.passMarker, "yes\\n");
-emit({
-  type: "attachment",
-  session_id: sessionId,
-  attachment: { type: "goal_status", met: true, sentinel: true, reason: "Done" },
-});
+// Recent Claude streams can omit the final goal_status attachment.
+if (paths.scenario === "pair") {
+  emit({ type: "attachment", session_id: sessionId, attachment: { type: "goal_status", met: true, reason: "Done" } });
+}
 emit({
   type: "result",
   subtype: "success",

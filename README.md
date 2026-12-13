@@ -56,13 +56,21 @@ stop hook keeps the agent working until the loop goal is judged complete. The
 `/goal` condition is limited to 4000 characters and the grader judges only the
 objective, so goal sidecar templates should be self-contained (include the
 required exit criteria); oversized objectives are tail-truncated as a last
-resort. By default, when the grader rejects a real Stop-hook attempt, Ralph
-stops that Claude process, clears the active goal, runs `/compact`, and
-reinstalls the same goal in the same Ralph turn. Ralph only records
-`claude.compaction_completed` after Claude emits a `compact_boundary`; the
-initial incomplete sentinel emitted while installing `/goal` is ignored. Set
-`claudeCompactOnIncompleteGoal` to `false` to retain Claude's native immediate
-continuation behavior.
+resort.
+
+By default, Claude gets to act on the first Stop hook rejection in place.
+If the grader rejects another response within 10 minutes in the same Ralph
+turn, Ralph stops Claude, clears the active goal, runs `/compact`, and reinstalls
+the same goal. Ralph includes the two most recent distinct rejection reasons
+in the resumed turn instructions, keeping up to 4096 characters per reason.
+If Claude exits with the goal still incomplete, Ralph also includes that
+feedback when resuming the session.
+
+Only separate responses from the main agent count. Installing a goal, duplicate
+reports of the same stop, and subagent events do not count. Each compact
+boundary resets the window, including when Claude compacts automatically.
+Ralph records `claude.compaction_completed` only after Claude emits a
+`compact_boundary` for the requested compaction.
 
 Ralph disables Claude's `ScheduleWakeup` tool: fallback alarms can otherwise
 keep a completed print session open until they fire. Ralph owns turn scheduling
@@ -685,10 +693,11 @@ RALPH_CONFIG=/path/to/cppgm-run.config.json npm run ralph
 - `claudePath`
   Default: `claude`
 - `claudeCompactOnIncompleteGoal`
-  Default: `true`. After a real Claude `/goal` Stop-hook verdict reports that
-  the goal is incomplete, compact the persisted Claude session and resume the
-  same goal and Ralph turn. A compact command must emit `compact_boundary` to
-  be accepted.
+  Defaults to `true`. Set to `false` to let Claude continue after repeated
+  Stop hook rejections without Ralph requesting compaction.
+- `claudeGoalCompactionWindowMs`
+  Defaults to `600000` (10 minutes). Two rejected responses within this
+  interval trigger a compaction when enabled. Use a positive integer.
 - `antigravityPython`
   Default: `python3`
 - `antigravityScriptPath`
@@ -860,8 +869,10 @@ without `privateWriteDir` retain their previous isolation behavior.
 - `RALPH_CLAUDE_PATH`
   Override the Claude executable
 - `RALPH_CLAUDE_COMPACT_ON_INCOMPLETE_GOAL`
-  Set to `0`, `false`, `no`, or `off` to disable same-turn compaction after an
-  incomplete Claude Stop-hook verdict
+  Set to `0`, `false`, `no`, or `off` to disable same-turn compaction after
+  repeated Claude Stop hook rejections
+- `RALPH_CLAUDE_GOAL_COMPACTION_WINDOW_MS`
+  Override the interval for a pair of rejections in milliseconds
 - `RALPH_IGNORE_LIMIT_WAIT`
   Set to `1`/`true` to clear a persisted Claude or Codex usage-limit deadline
   and retry the interrupted turn immediately. Equivalent to
