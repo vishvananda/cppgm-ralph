@@ -591,6 +591,7 @@ body.is-static-viz .combined-view-toggle {
 }
 
 .comparison-explanation,
+.comparison-work,
 .comparison-breakdowns {
   grid-column: 1 / -1;
   min-width: 0;
@@ -603,6 +604,32 @@ body.is-static-viz .combined-view-toggle {
 
 .comparison-explanation {
   margin: 0;
+}
+
+.comparison-work > summary {
+  cursor: pointer;
+  color: var(--text);
+  font-weight: 650;
+}
+
+.comparison-work-table {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.comparison-table.comparison-work-table td,
+.comparison-work-table thead th:nth-child(n+3) {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.comparison-work-table th[scope="rowgroup"] {
+  max-width: 17rem;
+  overflow-wrap: anywhere;
+}
+
+.comparison-work-table tbody:nth-child(even) {
+  background: var(--surface-raised);
 }
 
 .comparison-breakdowns > select {

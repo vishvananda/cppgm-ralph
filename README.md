@@ -250,6 +250,16 @@ refreshes local comparison accounting once per minute. Override the baseline
 artifact with `RALPH_VIZ_PUBLISHED_COMPARISON_URL`; by default it uses the
 public `ralph-run-viewer-zippy-960` export.
 
+The comparison charts group time and cost by the PA that started each
+provider turn. A later verification check can share a turn number without
+changing that assignment. **Upgrade and repair breakdown** separates original
+work, release formatting and requalification, and work on reopened PAs.
+Each row shows active time, total agent time, tokens including cached input,
+the cached portion, and cost. Select a chart point for the same breakdown
+on that milestone. The chart totals include each turn once. Ralph's standalone
+checks do not add provider time or tokens. Existing run logs are classified
+from their phase transitions when the comparison is generated.
+
 Tail views index event byte ranges in `.ralph/<run>/usage-cache` and load
 command output and test reports only for the selected turns. Usage and comparison
 accounting retain compact metadata instead of full transcripts. The index is
@@ -536,11 +546,16 @@ implementation and every third accepted checkpoint review. The audit
 reviews the implementation and runs focused validation. Ralph checks the
 file audit and enters `verify` for exhaustive acceptance on the final
 compiler. A clean passing verification advances without an extra provider
-turn. A failure at an earlier PA redirects implementation and audit to that
-PA. The saved `pendingVerification` target survives restarts. Each completed
-repair triggers fresh verification through that target, skipping provider
-turns on unaffected PAs. A failure at the target itself goes to the
-verification worker.
+turn. A failure at an earlier PA redirects implementation to that PA.
+Ralph saves both the `pendingVerification` target and the pre-repair
+`repairBase` commit across turns and restarts. While verification is pending,
+the audit phase's `repairPhase` selects `repairAudit`. Its prompt and graded
+goal cover the repair diff, the failed contract and any regressions introduced
+by the repair. The reviewer records unrelated pre-existing gaps for later.
+The same file audit still applies. Each completed repair triggers fresh
+verification through the saved target, skipping provider turns on unaffected
+PAs. A failure at the target itself goes to the verification worker.
+First-time assignments retain the full audit.
 
 The PA37 and PA45 gates use the exported LowIR compatibility path at
 `-O3`. Ralph requires the matching compiler digest, complete ladder,

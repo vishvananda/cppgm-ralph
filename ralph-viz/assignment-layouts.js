@@ -268,11 +268,27 @@
       summary.totalDurationMs > 0 || summary.status === "complete" || summary.status === "partial");
   }
 
+  function sumWorkBreakdowns(summaries) {
+    const result = {};
+    for (const summary of summaries) {
+      for (const kind of ["original", "upgrade", "repair"]) {
+        const part = summary?.workBreakdown?.[kind];
+        if (!part) continue;
+        const sum = result[kind] ??= {};
+        for (const field of ["turns", "durationMs", "totalDurationMs", "tokens", "cachedTokens", "cost"]) {
+          sum[field] = (sum[field] ?? 0) + (Number(part[field]) || 0);
+        }
+      }
+    }
+    return result;
+  }
+
   function aggregateSources(sources) {
     const summaries = sources.map((source) => source.summary);
     const started = summaries.some(summaryStarted);
     return {
       sources,
+      workBreakdown: sumWorkBreakdowns(summaries),
       status: !sources.length ? "not required" : !started ? "not started"
         : summaries.every((summary) => summary?.status === "complete") ? "complete" : "partial",
       turns: summaries.flatMap((summary) => summary?.turns ?? []),
@@ -358,6 +374,7 @@
     remapComparisonRows,
     comparisonRows,
     summaryStarted,
+    sumWorkBreakdowns,
     cumulativePoints,
   });
 })(globalThis);

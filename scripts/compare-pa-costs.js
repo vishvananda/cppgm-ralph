@@ -254,6 +254,7 @@ function readRunState(filePath) {
       statePath,
       activeStage,
       activeStageNumber: stageNumber(activeStage),
+      pendingVerification: state.pendingVerification ?? null,
       activePhase: typeof state.activePhase === "string" ? state.activePhase : null,
       activeSubset: typeof state.activeSubset === "string" ? state.activeSubset : null,
       turnsCompleted: Number.isInteger(state.turnsCompleted) ? state.turnsCompleted : null,
@@ -378,7 +379,7 @@ function eventThreadId(record) {
   );
 }
 
-function buildTurnMeta(events) {
+function buildTurnMeta(events, layout) {
   const attempts = buildRawTurnAttemptWindows(events);
   const byAttempt = new Map();
   const ensure = (attempt) => {
@@ -395,6 +396,7 @@ function buildTurnMeta(events) {
         startedAtMs: attempt?.startTime ?? null,
         stage: null,
         phase: null,
+        workKind: "original",
         subset: null,
         agentProvider: null,
         agentModel: null,
@@ -438,6 +440,15 @@ function buildTurnMeta(events) {
     if (!target) {
       return;
     }
+    // Post-turn checks, including the next PA's verification, may share the
+    // turn number. Only the provider's own checks can update its outcome.
+    if (event.event?.action === "turn-start") {
+      target.started = true;
+    } else if (target.started && !fillOnly &&
+        ((fields.stage && fields.stage !== target.stage) ||
+         (fields.phase && fields.phase !== target.phase))) {
+      return;
+    }
     for (const [key, value] of Object.entries(fields)) {
       if (value != null && value !== "" && (!fillOnly || target[key] == null)) {
         target[key] = value;
@@ -445,13 +456,26 @@ function buildTurnMeta(events) {
     }
   };
 
+  let upgradeTarget = null;
+  let repairTarget = null;
+  const rustgm = ASSIGNMENT_LAYOUT.normalizeLayoutId(layout) === "rustgm";
   for (const event of events) {
-    const turn = event.turnNumber;
-    if (!Number.isInteger(turn) || turn <= 0) {
-      continue;
-    }
     if (event.eventType === "ralph.phase-status") {
       const status = event.event?.phaseStatus ?? {};
+      const action = event.event?.action;
+      // Existing logs have no repairFor. Replay the handoff even when
+      // formatting or verification passed without a provider turn.
+      if (rustgm && status.phase === "format") upgradeTarget = status.stage;
+      if (action === "repair-required") {
+        repairTarget = status.stage;
+        continue;
+      }
+      if (status.phase === "verify") {
+        repairTarget = null;
+        if (action === "checked" && status.stage === upgradeTarget && status.allRequiredPassed) {
+          upgradeTarget = null;
+        }
+      }
       const agent = event.event?.agentProfile ?? {};
       const fields = {
         stage: status.stage,
@@ -461,6 +485,13 @@ function buildTurnMeta(events) {
         agentModel: agent.model,
         agentReasoningEffort: agent.reasoningEffort,
       };
+      if (action === "turn-start") {
+        const repairFor = status.repairFor ?? repairTarget;
+        const repairing = status.phase === "repairAudit" ||
+          (repairFor && stageNumber(status.stage) < stageNumber(repairFor));
+        fields.workKind = repairing ? "repair"
+          : upgradeTarget && status.stage === upgradeTarget ? "upgrade" : "original";
+      }
       if (typeof status.allRequiredPassed === "boolean") {
         fields.phaseStatusComplete = status.allRequiredPassed;
         fields.failedRequiredCheckCount = Array.isArray(status.failedRequiredChecks)
@@ -824,7 +855,9 @@ function fillDurationFallbacks(events, byTurn) {
       slot.durationMs = Math.max(0, slot.failedAtMs - starts[index].startTime - limitWaitOverlapMs(slot));
     } else if (bestDurationMs > 0) {
       slot.durationMs = Math.max(0, bestDurationMs - (subtractWait ? limitWaitOverlapMs(slot) : 0));
-    } else {
+    } else if (slot.started || slot.eventFirstMs != null) {
+      // A bare restart marker has no provider work. The next attempt's
+      // preflight time must not be charged to it.
       const nextTime = starts[index + 1]?.startTime;
       if (Number.isFinite(nextTime) && nextTime > starts[index].startTime) {
         slot.durationMs = Math.max(0, nextTime - starts[index].startTime - limitWaitOverlapMs(slot));
@@ -1297,7 +1330,7 @@ async function summarizeRun(run, options) {
   });
   const events = [...rawEvents, ...subagentEvents].sort((left, right) =>
     String(left.recordedAt ?? "").localeCompare(String(right.recordedAt ?? "")));
-  const byTurn = buildTurnMeta(events);
+  const byTurn = buildTurnMeta(events, run.layout);
   const resolveTurn = buildSessionTurnResolver(events);
   const threadIds = [...new Set(events.map(eventThreadId).filter(Boolean))];
 
@@ -1351,6 +1384,7 @@ async function summarizeRun(run, options) {
         activeDurationMs: 0,
         totalDurationMs: 0,
         cost: 0,
+        workBreakdown: {},
         activeTurns: 0,
         incompleteTurns: 0,
         usageLimitedTurns: 0,
@@ -1362,7 +1396,17 @@ async function summarizeRun(run, options) {
     row.durationMs += turnInfo.activeDurationMs;
     row.activeDurationMs += turnInfo.activeDurationMs;
     row.totalDurationMs += turnInfo.totalDurationMs;
-    row.cost += estimateCost(turnInfo.usage, model);
+    const cost = estimateCost(turnInfo.usage, model);
+    row.cost += cost;
+    const work = row.workBreakdown[turnInfo.workKind] ??= {
+      turns: 0, durationMs: 0, totalDurationMs: 0, tokens: 0, cachedTokens: 0, cost: 0,
+    };
+    work.turns += 1;
+    work.durationMs += turnInfo.activeDurationMs;
+    work.totalDurationMs += turnInfo.totalDurationMs;
+    work.tokens += turnInfo.usage.total_tokens;
+    work.cachedTokens += turnInfo.usage.cached_input_tokens;
+    work.cost += cost;
     row.phases.set(turnInfo.phase ?? "unknown", (row.phases.get(turnInfo.phase ?? "unknown") ?? 0) + 1);
     if (turnInfo.hasSessionActivity && !turnInfo.hasTaskComplete) {
       row.activeTurns += 1;
@@ -1425,7 +1469,7 @@ function paSummary(run, pa) {
     ...row,
     status: runAdvancedPastPa
       ? "complete"
-      : activeInThisPa || row.incompleteTurns > 0
+      : activeInThisPa || run.state?.pendingVerification === pa || row.incompleteTurns > 0
         ? "partial"
         : "complete",
     phases: [...row.phases.entries()].map(([phase, count]) => `${phase}:${count}`).join(","),
@@ -1444,7 +1488,7 @@ function isCompleteRunState(state) {
 }
 
 function totalSummary(rows) {
-  return rows.reduce(
+  const summary = rows.reduce(
     (total, row) => ({
       turns: total.turns + row.turns.length,
       durationMs: total.durationMs + row.durationMs,
@@ -1468,6 +1512,8 @@ function totalSummary(rows) {
       partialRows: 0,
     },
   );
+  summary.workBreakdown = ASSIGNMENT_LAYOUT.sumWorkBreakdowns(rows);
+  return summary;
 }
 
 function turnDurationSummaries(run) {
@@ -1484,6 +1530,7 @@ function turnDurationSummaries(run) {
       totalDurationMs: turn.totalDurationMs,
       phase: turn.phase ?? null,
       stage: turn.stage ?? null,
+      workKind: turn.workKind,
       key: turn.key ?? String(turn.turn),
     }));
 }
@@ -1500,6 +1547,7 @@ function turnUsageSummaries(run) {
       usage: normalizeUsage(turn.usage) ?? emptyUsage(),
       phase: turn.phase ?? null,
       stage: turn.stage ?? null,
+      workKind: turn.workKind,
       key: turn.key ?? String(turn.turn),
     }));
 }

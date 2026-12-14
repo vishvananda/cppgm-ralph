@@ -14,6 +14,7 @@ export function compactRunUsageEvent(record) {
   if (event.phaseStatus) {
     const status = event.phaseStatus;
     event.phaseStatus = { stage: status.stage, phase: status.phase, subset: status.subset,
+      ...(status.repairFor ? { repairFor: status.repairFor } : {}),
       allRequiredPassed: status.allRequiredPassed,
       failedRequiredChecks: status.failedRequiredChecks?.map(() => null) };
   }

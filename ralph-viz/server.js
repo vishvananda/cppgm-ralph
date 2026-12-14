@@ -7138,10 +7138,11 @@ function comparisonSummaryForChart(summary, pa) {
   );
   return {
     pa,
-    turns: Array.isArray(summary.turns) && summary.turns.length ? [String(summary.turns.length)] : [],
+    turns: Array.isArray(summary.turns) ? summary.turns : [],
     durationMs: activeDurationMs,
     activeDurationMs,
     totalDurationMs,
+    ...(summary.workBreakdown ? { workBreakdown: summary.workBreakdown } : {}),
     cost: Math.max(0, Number(summary.cost) || 0),
     status: summary.status === "partial" ? "partial" : "complete",
   };

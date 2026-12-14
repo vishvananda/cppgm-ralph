@@ -12,7 +12,7 @@ const names = ["comparisonCellHtml", "comparisonTotalForRows", "comparisonSummar
   "defaultRunComparisonThrough", "defaultCombinedComparisonThrough", "highlightedComparisonRunIndex", "comparisonCumulativeSeries",
   "comparisonAxisLabel", "comparisonEChartResponsiveLayout", "comparisonRunOrder",
   "comparisonRunColor", "comparisonRunKey", "comparisonRunVisible", "comparisonRunDefaultVisible",
-  "loadComparison", "isActiveRunMeta"];
+  "comparisonWorkTableHtml", "comparisonMilestoneDetailsHtml", "loadComparison", "isActiveRunMeta"];
 const context = vm.createContext({
   URLSearchParams,
   ASSIGNMENT_LAYOUT: layout,
@@ -74,6 +74,28 @@ function fixture() {
     })),
   };
 }
+
+test("upgrade and repair detail follows the selected range, milestone and run order", () => {
+  const part = { turns: 1, durationMs: 600, totalDurationMs: 800, tokens: 1000, cachedTokens: 800, cost: 2 };
+  const run = (kind) => ({ status: "complete", turns: ["1"], cost: 2, durationMs: 600,
+    workBreakdown: { [kind]: part } });
+  const runs = [{ layout: "rustgm", label: "Opus <local>" }, { layout: "rustgm", label: "Sol" }];
+  const rows = layout.comparisonRows({ runs, through: "pa45", rows: [
+    { pa: "pa1", runs: [run("repair"), run("original")] },
+    { pa: "pa2", runs: [run("repair"), run("upgrade")] },
+  ] }, "rustgm");
+  const table = context.comparisonWorkTableHtml(rows, [1, 0], [runs[1], runs[0]]);
+  assert.match(table, /Original work/);
+  assert.match(table, /Upgrade/);
+  assert.match(table, /Opus &lt;local&gt;/);
+  assert.ok(table.indexOf("Sol") < table.indexOf("Opus"));
+  assert.match(table, /Repairs[\s\S]*1200ms[\s\S]*1600ms[\s\S]*2000[\s\S]*1600[\s\S]*\$4/);
+  const details = context.comparisonMilestoneDetailsHtml(rows[0], [0, 1], runs);
+  assert.match(details, /Repairs[\s\S]*600ms/);
+  assert.doesNotMatch(details, /Upgrade/);
+  assert.equal(context.comparisonWorkTableHtml(rows.slice(0, 1), [1], [runs[1]]), "");
+  assert.equal(context.comparisonWorkTableHtml(fixture().rows, [0], [runs[0]]), "");
+});
 
 test("visible runs get colors first and reordered series retain the correct source values", () => {
   const runs = Array.from({ length: 14 }, (_, index) => ({

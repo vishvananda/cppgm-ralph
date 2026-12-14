@@ -344,6 +344,13 @@ async function main() {
   await fs.mkdir(CHECK_LOG_DIR_PATH, { recursive: true });
   await fs.mkdir(EVENTS_DIR_PATH, { recursive: true });
   const state = await loadState();
+  // Older runners can stop immediately after queuing a repair, before
+  // recording a baseline. Only capture HEAD when the repair hasn't started.
+  if (state.pendingVerification && !state.repairBase && !state.activeTurn &&
+      state.activePhase === CONFIG.phases[0].name && !state.phaseAttempted &&
+      !state.lastTestStatus && (await getGitStatus(CONFIG.workdir)).clean) {
+    state.repairBase = (await runGitCommand(["rev-parse", "HEAD"], CONFIG.workdir)).output.trim();
+  }
   const startupAgentProfile = resolvePhaseAgentProfile(resolveActivePhase(state));
   const persistedLimitResume = await handlePersistedProviderLimitWait(
     state,
@@ -523,6 +530,10 @@ async function main() {
     }
     state.pendingCheckpoint = pendingCheckpoint;
     phaseStatus.pendingCheckpoint = pendingCheckpoint;
+    if (state.pendingVerification) {
+      phaseStatus.repairFor = state.pendingVerification;
+      phaseStatus.repairBase = state.repairBase;
+    }
     phaseStatus.checkpointReview = checkpointReviewStateForTarget(state.checkpointReview, {
       phase: phase.name,
       stage: phaseStatus.stage,
@@ -603,7 +614,9 @@ async function main() {
         turnNumber, action: "repair-required",
       }));
       Object.assign(state, {
-        pendingVerification: phaseStatus.stage, activeStage: repairStage, activePhase: CONFIG.phases[0].name,
+        pendingVerification: phaseStatus.stage,
+        repairBase: (await runGitCommand(["rev-parse", "HEAD"], CONFIG.workdir)).output.trim(),
+        activeStage: repairStage, activePhase: CONFIG.phases[0].name,
         activeSubset: null, activeTurn: null, phaseAttempted: false, pendingCheckpoint: null,
         checkpointReview: null, lastTestStatus: null, lastExitCode: 1, turnsCompleted: turnNumber,
         updatedAt: new Date().toISOString(),
@@ -663,6 +676,7 @@ async function main() {
           phaseCheckReuse = buildPhaseCheckReuse(phaseStatus, checkpointPhase);
           await saveState({
             pendingVerification: state.pendingVerification,
+            repairBase: state.repairBase,
             threadId,
             threadAgent: activeThreadProfile,
             eventLogPath: buildEventLogPath(threadId),
@@ -696,6 +710,7 @@ async function main() {
         }
         await saveState({
           pendingVerification: state.pendingVerification,
+          repairBase: state.repairBase,
           threadId,
           threadAgent: activeThreadProfile,
           eventLogPath: buildEventLogPath(threadId),
@@ -732,6 +747,7 @@ async function main() {
         const checkpointReview = markCheckpointReviewed(state.checkpointReview);
         await saveState({
           pendingVerification: state.pendingVerification,
+          repairBase: state.repairBase,
           threadId,
           threadAgent: activeThreadProfile,
           eventLogPath: buildEventLogPath(threadId),
@@ -770,7 +786,7 @@ async function main() {
             throw new Error(`Cannot resume verification of ${target} after repairing ${phaseStatus.stage}`);
           }
           Object.assign(state, {
-            pendingVerification: null, activeStage: target, activePhase: nextPhase.name,
+            pendingVerification: null, repairBase: null, activeStage: target, activePhase: nextPhase.name,
             activeSubset: null, activeTurn: null, phaseAttempted: false, pendingCheckpoint: null,
             checkpointReview: null, lastTestStatus: testStatus, lastExitCode: 0, turnsCompleted: turnNumber,
             updatedAt: new Date().toISOString(),
@@ -782,6 +798,7 @@ async function main() {
         phaseCheckReuse = buildPhaseCheckReuse(phaseStatus, nextPhase);
         await saveState({
           pendingVerification: state.pendingVerification,
+          repairBase: state.repairBase,
           threadId,
           threadAgent: activeThreadProfile,
           eventLogPath: buildEventLogPath(threadId),
@@ -819,6 +836,7 @@ async function main() {
         const firstPhase = CONFIG.phases[0];
         await saveState({
           pendingVerification: state.pendingVerification,
+          repairBase: state.repairBase,
           threadId,
           threadAgent: activeThreadProfile,
           eventLogPath: buildEventLogPath(threadId),
@@ -858,6 +876,7 @@ async function main() {
 
       await saveState({
         pendingVerification: state.pendingVerification,
+        repairBase: state.repairBase,
         threadId,
         threadAgent: activeThreadProfile,
         eventLogPath: buildEventLogPath(threadId),
@@ -991,6 +1010,7 @@ async function main() {
 
     const preTurnState = {
       pendingVerification: state.pendingVerification,
+      repairBase: state.repairBase,
       threadId: activeThreadId,
       threadAgent: activeThreadProfile,
       eventLogPath: buildEventLogPath(activeThreadId),
@@ -1411,6 +1431,7 @@ async function main() {
     const phaseAttemptedAfterTurn = cleanupOnlyTurn ? state.phaseAttempted === true : true;
     await saveState({
       pendingVerification: state.pendingVerification,
+      repairBase: state.repairBase,
       threadId: activeThreadId,
       threadAgent: activeThreadProfile,
       eventLogPath: buildEventLogPath(activeThreadId),
@@ -1830,6 +1851,8 @@ function buildTemplateContext({ testStatus, gitStatus, turnNumber = null, phase 
 
   return {
     defaultPrompt: DEFAULT_PROMPT,
+    repairFor: phaseStatus?.repairFor ?? "",
+    repairBase: phaseStatus?.repairBase ?? "the parent of the first repair commit (identify it from git log and the stage notes)",
     runName: CONFIG.runName,
     name: CONFIG.name,
     workdir: CONFIG.workdir,
@@ -5004,7 +5027,10 @@ function resolveActiveTestSubset(state, stageName = null) {
 function resolveActivePhase(state) {
   const savedPhase = CONFIG.phases.find((phase) => phase.name === state?.activePhase);
   if (savedPhase && phaseAppliesToCurrentTarget(savedPhase, state)) {
-    return savedPhase;
+    // A stopped run may already have queued a regular audit with an older
+    // configuration. Leave an in-flight or already attempted review alone.
+    return state.pendingVerification && savedPhase.repairPhase && !state.activeTurn && !state.phaseAttempted
+      ? getPhaseByName(savedPhase.repairPhase) : savedPhase;
   }
   return CONFIG.phases.find((phase) => !phase.checkpointOnly && phaseAppliesToCurrentTarget(phase, state)) ?? CONFIG.phases[0];
 }
@@ -5049,7 +5075,8 @@ function getNextPhase(phase, state = null) {
       continue;
     }
     if (phaseAppliesToCurrentTarget(candidate, state)) {
-      return candidate;
+      return state?.pendingVerification && candidate.repairPhase
+        ? getPhaseByName(candidate.repairPhase) : candidate;
     }
   }
   return null;
@@ -9229,6 +9256,7 @@ async function loadState() {
           ? parsed.lastTestStatus
           : null,
       pendingVerification: normalizeStageName(parsed.pendingVerification),
+      repairBase: /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(parsed.repairBase) ? parsed.repairBase : null,
       activeStage: normalizeStageName(parsed.activeStage),
       activeSubset: normalizeTestSubset(parsed.activeSubset),
       activePhase: typeof parsed.activePhase === "string" ? parsed.activePhase : null,
@@ -9875,6 +9903,7 @@ function normalizePhaseDefinition(phase, checks) {
     checks: normalizedChecks,
     runWhenChecksPass: parseBoolean(phase.runWhenChecksPass, false),
     repairEarlierStages: parseBoolean(phase.repairEarlierStages, false),
+    repairPhase: sanitizeOptionalIdentifier(phase.repairPhase, `phases.${name}.repairPhase`),
     runOnFirstSubsetOnly: parseBoolean(phase.runOnFirstSubsetOnly, false),
     runOnLastSubsetOnly: parseBoolean(phase.runOnLastSubsetOnly, false),
     checkpointOnRequiredChecks: parseBoolean(phase.checkpointOnRequiredChecks, false),
@@ -9927,8 +9956,16 @@ function normalizeOptionalNonEmptyString(value, label) {
 function validatePhaseControlTargets(phases) {
   const names = new Set(phases.map((phase) => phase.name));
   for (const phase of phases) {
+    if (phase.repairPhase && names.has(phase.repairPhase)) {
+      const index = phases.findIndex((candidate) => candidate.name === phase.repairPhase);
+      if (index <= phases.indexOf(phase) || !phases[index].checkpointOnly ||
+          !phases.slice(index + 1).some((next) => !next.checkpointOnly && next.repairEarlierStages)) {
+        throw new Error(`Config phase ${phase.name} repairPhase must be a later checkpointOnly phase before verification`);
+      }
+    }
     for (const [field, target] of [
       ["checkpointPhase", phase.checkpointPhase],
+      ["repairPhase", phase.repairPhase],
       ["returnPhaseOnIncompletePrimary", phase.returnPhaseOnIncompletePrimary],
       ...Object.entries(phase.checkpointPhases ?? {}).map(([stage, target]) => [`checkpointPhases.${stage}`, target]),
     ]) {

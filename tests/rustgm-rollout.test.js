@@ -52,6 +52,10 @@ test("RustGM requalification repairs only broken stages and resumes verification
   git("init", "--bare", "-q", file("remote.git"));
   git("remote", "add", "origin", file("remote.git"));
   git("push", "-qu", "origin", "HEAD");
+  const base = git("rev-parse", "HEAD").toString().trim();
+  for (const template of ["repairAudit", "repairAudit-goal", "audit", "audit-goal"]) {
+    fs.copyFileSync(path.join(root, "examples/rustgm-v1", template + ".md"), file("v1sol." + template + ".md"));
+  }
   const stateDir = path.join(config.stateBaseDir, "v1sol-fake-xhigh");
   fs.mkdirSync(stateDir, { recursive: true });
   const statePath = path.join(stateDir, "state.json");
@@ -95,8 +99,8 @@ emit({ type: "model.content", block: { text: "done" } });
 emit({ type: "model.complete" });
 emit({ type: "driver.completed", usage: { inputTokens: 1, outputTokens: 1 } });
 `);
-  Object.assign(config, { model: "fake", provider: "strands", loopGoalsEnabled: false,
-    stopAfterStage: "pa3", sessionIsolation: false, resourceLimits: false, strandsPath: runner });
+  Object.assign(config, { model: "fake", provider: "strands", loopGoalsEnabled: true,
+    stopAfterStage: "pa4", sessionIsolation: false, resourceLimits: false, strandsPath: runner });
   const run = maxTurns => {
     fs.writeFileSync(file("v1sol.config.json"), JSON.stringify({ ...config, maxTurns }));
     const result = spawnSync(process.execPath, [path.join(root, "ralph.js")], {
@@ -105,16 +109,39 @@ emit({ type: "driver.completed", usage: { inputTokens: 1, outputTokens: 1 } });
     });
     return { status: result.status, output: result.stdout + result.stderr };
   };
+  const queued = run(3);
+  assert.match(queued.output, /Repairing pa1 before repeating verify for pa3/);
+  assert.equal(state().repairBase, base);
+  // Simulate a stop at repair-required under the previous runner.
+  const legacy = state();
+  delete legacy.repairBase;
+  fs.writeFileSync(statePath, JSON.stringify(legacy));
   const first = run(4);
-  assert.match(first.output, /Repairing pa1 before repeating verify for pa3/);
   assert.equal(state().pendingVerification, "pa3", first.output);
-  assert.equal(state().activePhase, "audit");
+  assert.equal(state().activePhase, "repairAudit");
+  assert.equal(state().repairBase, base);
   const second = run(12);
   assert.equal(second.status, 0, second.output);
-  assert.equal(state().activeStage, "pa4", second.output);
-  assert.equal(state().activePhase, "implement");
+  assert.equal(state().activeStage, null, second.output);
   assert.equal(state().pendingVerification, null);
-  assert.equal(fs.readFileSync(file("turns"), "utf8"), "pa1 implement\npa1 audit\npa2 implement\npa2 audit\n");
+  assert.equal(state().repairBase, null);
+  assert.equal(fs.readFileSync(file("turns"), "utf8"),
+    "pa1 implement\npa1 repairAudit\npa2 implement\npa2 repairAudit\npa4 audit\n");
+  const events = fs.readFileSync(path.join(stateDir, "events", "run.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  const prompts = events.filter(e => e.eventType === "ralph.prompt").map(e => e.event.prompt);
+  const goals = events.filter(e => e.eventType === "ralph.goal" && e.event.action === "set").map(e => e.event.goal.objective);
+  for (const index of [1, 3]) {
+    for (const text of [prompts[index], goals[index]]) {
+      assert.ok(text.includes(base), text);
+      assert.match(text, /through `pa3`/);
+      assert.match(text, /unrelated pre-existing/i);
+      assert.doesNotMatch(text, /Resolve known\s+in-scope defects/);
+    }
+  }
+  assert.match(prompts.at(-1), /Independently close RustGM `pa4`/);
+  assert.match(goals.at(-1), /Resolve known\s+in-scope defects/);
+  assert.deepEqual(events.filter(e => e.eventType === "ralph.phase-status" && e.event.action === "turn-start")
+    .map(e => e.event.phaseStatus.repairFor), ["pa3", "pa3", "pa3", "pa3", undefined]);
   assert.deepEqual(fs.readFileSync(file("checks"), "utf8").split("\n").filter(x => x.startsWith("through")),
-    ["through pa3", "through pa3", "through pa3"]);
+    ["through pa3", "through pa3", "through pa3", "through pa4"]);
 });

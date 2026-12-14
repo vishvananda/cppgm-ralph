@@ -4908,11 +4908,20 @@ function buildTestStatusMap(records) {
 
 function buildPhaseStatusMap(records) {
   const map = new Map();
+  const started = new Map();
   const successfulTests = new Map();
   for (const r of records) {
     const candidate = phaseStatusCandidateFromRecord(r);
     if (candidate) {
       const turn = displayTurnForRecord(r);
+      // The ladder can run several more checks under this number without
+      // another provider turn. Preserve the phase the worker actually ran.
+      if (candidate.action === "turn-start") started.set(turn, candidate.status);
+      const owner = started.get(turn);
+      if (candidate.action === "repair-required" ||
+          (owner && (candidate.status.stage !== owner.stage || candidate.status.phase !== owner.phase))) {
+        continue;
+      }
       const previous = map.get(turn);
       if (!previous || phaseStatusCandidateIsNewer(candidate, previous)) {
         map.set(turn, candidate);
@@ -8134,9 +8143,31 @@ function comparisonThroughOptions(rows, through) {
   return rows.map((row, index) => `<option value="${index + 1}"${index + 1 === through ? " selected" : ""}>${escapeHtml(row.label ?? row.pa)}</option>`).join("");
 }
 
+function comparisonWorkTableHtml(rows, runOrder, runs) {
+  const body = runOrder.map((runIndex, position) => {
+    const work = ASSIGNMENT_LAYOUT.sumWorkBreakdowns(rows.map(row => row.runs?.[runIndex]));
+    if (!work.upgrade && !work.repair) return "";
+    const label = escapeHtml(runs[position]?.label ?? `run ${runIndex + 1}`);
+    const parts = [["Original work", work.original], ["Upgrade", work.upgrade], ["Repairs", work.repair]]
+      .filter(([, part]) => part);
+    const lines = parts.map(([name, part], index) => `<tr>
+      ${index === 0 ? `<th rowspan="${parts.length}" scope="rowgroup">${label}</th>` : ""}
+      <th scope="row">${name}</th><td>${fmtInt(part.turns)}</td>
+      <td>${formatHhhMmSs(part.durationMs)}</td><td>${formatHhhMmSs(part.totalDurationMs)}</td>
+      <td>${fmtInt(part.tokens)}</td><td>${fmtInt(part.cachedTokens)}</td><td>${formatUsd(part.cost)}</td>
+    </tr>`).join("");
+    return `<tbody>${lines}</tbody>`;
+  }).join("");
+  if (!body) return "";
+  return `<div class="comparison-table-scroll"><table class="comparison-table comparison-work-table">
+    <thead><tr><th>Run</th><th>Work</th><th>Turns</th><th>Active time</th><th>Agent time</th>
+      <th>Tokens</th><th>Of which cached</th><th>Cost</th></tr></thead>${body}</table></div>`;
+}
+
 function comparisonMilestoneDetailsHtml(row, runOrder, runs) {
   return `<strong>${escapeHtml(row.label ?? row.pa)}</strong>
     ${row.note ? `<p class="comparison-meta">${escapeHtml(row.note)}</p>` : ""}
+    ${comparisonWorkTableHtml([row], runOrder, runs)}
     ${runOrder.map((runIndex, position) => `<div class="comparison-breakdown-run">
       <strong>${escapeHtml(runs[position]?.label ?? `run ${runIndex + 1}`)}</strong>
       ${comparisonCellHtml(row.runs?.[runIndex])}</div>`).join("")}`;
@@ -8157,7 +8188,13 @@ function renderComparisonCharts(rows, runOrder, orderedRuns) {
   wrap.className = "comparison-charts";
   const legend = comparisonRunLegendHtml(orderedRuns);
   const explanation = '<p class="comparison-explanation">Spending grouped by capability, not chronology. All earlier-only work is included; matched milestones may have different requirements. Select a point for original PA details.</p>';
-  const breakdowns = `<details class="comparison-breakdowns"><summary>Milestone / original PA details</summary>
+  const workTable = comparisonWorkTableHtml(rows, runOrder, orderedRuns);
+  const workDetails = workTable ? `<details class="comparison-work" open>
+    <summary>Upgrade and repair breakdown</summary>
+    <p>Totals for the displayed range. Upgrade covers formatting and requalification at the release target.
+    Repairs include implementation and review on reopened assignments. The charts include all three categories.</p>
+    ${workTable}</details>` : "";
+  const breakdowns = workDetails + `<details class="comparison-breakdowns"><summary>Milestone / original PA details</summary>
     <select class="comparison-select" aria-label="Milestone details">${comparisonThroughOptions(rows, rows.length)}</select>
     <div class="comparison-breakdown-body"></div></details>`;
   if (window.echarts) {
@@ -8590,10 +8627,14 @@ function comparisonChartTooltipHtml(params, colorBySeries, valueFormatter, secon
       const summary = milestone?.runs?.[runOrder[position]];
       const nativeDetail = summary?.status === "not required" ? "Not separately required"
         : summary?.sources?.map((source) => `${source.pa.toUpperCase()} ${valueFormatter(source.summary?.[field] ?? 0)} (${source.summary?.status ?? "not started"})`).join(" + ");
+      const work = summary?.workBreakdown;
+      const extra = [["Upgrade", work?.upgrade], ["Repairs", work?.repair]]
+        .filter(([, part]) => part).map(([label, part]) => `${label} ${valueFormatter(part[field])}`).join(" · ");
       return `
         <div class="comparison-tooltip-row">
           <span class="comparison-tooltip-dot" style="background:${escapeHtml(color)}"></span>
-          <span>${escapeHtml(seriesName)}${nativeDetail ? `<span class="comparison-tooltip-native">${escapeHtml(nativeDetail)}</span>` : ""}</span>
+          <span>${escapeHtml(seriesName)}${nativeDetail ? `<span class="comparison-tooltip-native">${escapeHtml(nativeDetail)}</span>` : ""}
+            ${extra ? `<span class="comparison-tooltip-native">${escapeHtml(extra)}</span>` : ""}</span>
           <span class="comparison-tooltip-values">${values}</span>
         </div>
       `;

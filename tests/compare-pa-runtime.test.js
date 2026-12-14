@@ -191,3 +191,80 @@ test("PA comparison prices each root turn with its phase agent model", async () 
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("verification keeps provider turns on their own PA and splits upgrades and repairs exactly once", async t => {
+  const work = await mkdtemp(path.join(os.tmpdir(), "ralph-repair-costs-"));
+  t.after(() => rm(work, { recursive: true, force: true }));
+  const shape = "v1opus-claude-opus-5-5-xhigh";
+  const run = path.join(work, ".ralph", shape);
+  await mkdir(path.join(run, "events"), { recursive: true });
+  const records = [];
+  let tick = 0;
+  function emit(turnNumber, eventType, fields) {
+    records.push(JSON.stringify({ turnNumber, eventType, threadId: "session-" + turnNumber,
+      recordedAt: new Date(Date.UTC(2026, 11, 14) + 1000 * tick++).toISOString(),
+      event: { type: eventType, ...fields } }));
+  }
+  function phase(n, stage, name, action, extra = {}) {
+    emit(n, "ralph.phase-status", { action, phaseStatus: {
+      stage, phase: name, allRequiredPassed: action === "checked", ...extra,
+    } });
+  }
+  function turn(n, stage, name, extra) {
+    phase(n, stage, name, "turn-start", extra);
+    emit(n, "ralph.prompt", { prompt: "Verify changes" });
+    emit(n, "turn.completed", { usage: {
+      input_tokens: 800, cached_input_tokens: 600, output_tokens: 200, total_tokens: 1000,
+    } });
+    phase(n, stage, name, "checked", extra);
+  }
+  turn(1, "pa11", "audit");
+  turn(2, "pa37", "format");
+  phase(2, "pa37", "verify", "repair-required");
+  turn(3, "pa11", "implement");
+  turn(4, "pa11", "audit");
+  phase(4, "pa37", "verify", "repair-required");
+  turn(5, "pa13", "implement");
+  turn(6, "pa13", "repairAudit", { repairFor: "pa37" });
+  phase(6, "pa37", "verify", "checked");
+  turn(7, "pa38", "audit");
+  phase(7, "pa38", "verify", "repair-required");
+  turn(8, "pa37", "implement");
+  turn(9, "pa37", "repairAudit", { repairFor: "pa38" });
+  phase(9, "pa38", "verify", "checked");
+  emit(9, "ralph.turn-restart", { reason: "event-log-ahead-of-state" });
+  turn(10, "pa39", "verify");
+  // A subsequent release with a clean formatting check and an actual
+  // verification turn. Later checks share the previous turn number.
+  phase(10, "pa39", "format", "checked");
+  turn(11, "pa39", "verify");
+  turn(12, "pa15", "implement", { repairFor: "pa40" });
+  await writeFile(path.join(run, "events/run.jsonl"), records.join("\n") + "\n");
+  const { stdout } = await execFileAsync(process.execPath, [
+    SCRIPT, "--format", "json", "--through", "pa88", "--work-dir", work,
+    "--ralph-dir", path.join(work, ".ralph"), "--codex-dir", work, "--claude-dir", work, shape,
+  ]);
+  const { runs: [result], rows } = JSON.parse(stdout);
+  const pa = name => rows.find(row => row.pa === name).runs[0];
+  assert.equal(pa("pa11").phases, "audit:2,implement:1");
+  assert.equal(pa("pa11").workBreakdown.original.tokens, 1000);
+  assert.equal(pa("pa11").workBreakdown.repair.tokens, 2000);
+  assert.equal(pa("pa13").phases, "implement:1,repairAudit:1");
+  assert.equal(pa("pa37").phases, "format:1,implement:1,repairAudit:1");
+  assert.equal(pa("pa38").phases, "audit:1");
+  assert.equal(pa("pa39").workBreakdown.original.turns, 1);
+  assert.equal(pa("pa39").workBreakdown.upgrade.turns, 1);
+  assert.equal(result.turnDurations.length, 12);
+  assert.equal(result.turnUsages[3].stage, "pa11");
+  assert.equal(result.turnUsages[3].workKind, "repair");
+  assert.equal(result.turnDurations[5].stage, "pa13");
+  const { original, upgrade, repair } = result.total.workBreakdown;
+  assert.deepEqual([original.turns, upgrade.turns, repair.turns], [3, 2, 7]);
+  assert.equal(repair.durationMs, 7000);
+  assert.equal(repair.cachedTokens, 4200);
+  assert.equal(result.total.durationMs, 12000);
+  assert.equal(result.total.usage.total_tokens, 12000);
+  assert.equal(result.total.turns, 12);
+  assert.ok(result.total.cost > 0);
+  assert.ok(Math.abs(original.cost + upgrade.cost + repair.cost - result.total.cost) < 1e-9);
+});
