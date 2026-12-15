@@ -150,8 +150,13 @@ test("RustGM requalification repairs only broken stages and resumes verification
   for (const index of [1, 3]) {
     for (const text of [prompts[index], goals[index]]) {
       assert.ok(text.includes(base), text);
-      assert.match(text, /through `pa3`/);
-      assert.match(text, /unrelated pre-existing/i);
+      const review = text.replace(/\s+/g, " ");
+      assert.match(review, /Ralph alone runs the full ladder through `pa3` after handoff/);
+      assert.match(review, /demonstrated regression caused by the repair in behavior or required output/);
+      assert.match(review, /Preserve exact IDs and ordering where required/);
+      assert.match(review, /Recording incidental numbering differences .*unrelated pre-existing issues is sufficient/);
+      assert.match(review, /Only if the repair changed a reference sidecar/);
+      assert.match(review, /Unchanged references need no justification/);
       assert.doesNotMatch(text, /Resolve known\s+in-scope defects/);
     }
   }

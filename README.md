@@ -574,8 +574,11 @@ turn. A failure at an earlier PA redirects implementation to that PA.
 Ralph saves both the `pendingVerification` target and the pre-repair
 `repairBase` commit across turns and restarts. While verification is pending,
 the audit phase's `repairPhase` selects `repairAudit`. Its prompt and graded
-goal cover the repair diff, the failed contract and any regressions introduced
-by the repair. The reviewer records unrelated pre-existing gaps for later.
+goal cover the repair diff, the failed contract and demonstrated regressions
+in behavior or required output. The reviewer preserves exact IDs and ordering
+where the handout, graded mode or a consumer requires them. Recording
+incidental numbering differences and unrelated pre-existing gaps is sufficient.
+Only changes to reference sidecars require correction evidence under `spec.md`.
 The same file audit still applies. Each completed repair triggers fresh
 verification through the saved target, skipping provider turns on unaffected
 PAs. A failure at the target itself goes to the verification worker.

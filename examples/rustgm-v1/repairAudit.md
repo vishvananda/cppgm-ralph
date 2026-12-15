@@ -9,15 +9,24 @@ to identify the failing cases and the contract they exercise.
 
 Check that the repair handles the underlying behavior beyond the exact
 fixtures. Trace the changed compiler paths into directly affected consumers,
-including later assignments. Fix remaining failures of the repaired contract
-and regressions caused by the repair. Run the affected tests and focused
-regressions. Reuse applicable evidence for unchanged code. Verify any
-reference correction using the evidence required by `spec.md`.
+including later assignments. Run the affected tests and focused regressions.
+Reuse applicable evidence for unchanged code. Fix remaining failures of the
+repaired contract and any demonstrated regression caused by the repair in
+behavior or required output.
 
-Keep this review scoped to the repair. Record unrelated pre-existing gaps
-separately and leave them for future work. Skip a fresh whole-stage audit,
-exhaustive reference comparisons and the full ladder. Ralph runs the ladder
-through `{{repairFor}}` after this review.
+Preserve exact IDs and ordering where required by the handout, graded mode
+or a consumer. For example, when an extra inspection mode shows a changed
+ID on an execution fixture, check whether the ID is required or affects
+behavior. Recording incidental numbering differences outside those
+requirements and unrelated pre-existing issues is sufficient, even if a
+probe previously matched the reference.
+
+Preserve fixtures. Only if the repair changed a reference sidecar, verify
+that correction under `spec.md`. Unchanged references need no justification.
+
+Skip a fresh whole-stage audit and exhaustive reference comparisons.
+Ralph alone runs the full ladder through `{{repairFor}}` after handoff.
+Its result is outside this goal.
 
 Record the reviewed commits, findings and reproducible validation in the
 stage notes. Commit intended changes, run the required checks on the final
