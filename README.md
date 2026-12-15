@@ -136,8 +136,12 @@ refusals across Codex, Claude, Antigravity CLI, or other providers) are
 treated as false positives by default (`"recoverOnSafetyStop": true`, with
 `"compilerRecoveryOnSafetyStop"` accepted as an alias). When a provider flags
 a turn, Ralph records the failed turn and recovery event, then starts a new
-Ralph turn with a fresh provider thread, fresh phase checks, and a normal
-prompt and goal so compiler work continues from the current repository state.
+Ralph turn with a fresh provider thread and a normal prompt and goal. If a
+required primary test failed before the interrupted turn, Ralph can reuse
+that failure for the next handoff when the checkout stayed clean at the
+same commit and the target and checks still match. A changed checkout,
+passing verification or storage refusal triggers fresh checks. Ralph logs
+the reuse and checks the worker's next completed turn normally.
 Uncommitted partial edits from the interrupted turn are not auto-committed or
 downgraded into a cleanup-only turn, and partial checkpoint progress is
 preserved. Set `"recoverOnSafetyStop": false` (or
@@ -547,6 +551,11 @@ the checkout. The adapter builds the seed once before dispatching to the
 export's driver. It reads fresh JSON reports and uses the published gate
 lists and case counts. The pre-PA38 adapter remains available for runs
 still using the older release.
+
+For PA37 and PA45, a stage 1 ladder failure is reported under the assignment
+that built the self-hosted compiler. The log identifies the nested check,
+its failing cases when available, and the evidence directory. The entire
+self-hosting gate counts as one result even if several cases failed.
 
 | Command | Coverage |
 | --- | --- |

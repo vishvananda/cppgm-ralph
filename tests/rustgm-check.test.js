@@ -132,6 +132,10 @@ for gate in gates:
    row["diagnostic"]="storage: Only 33.9 GiB free; 40 GiB required. Run make tidy first.\\n"
   if bad=="real-failure":row["failures"]=[{"case":"actual","errors":["mismatch"]}]
  if gate=="self-hosting":
+  if failed:
+   row["failures"]=[dict(check="host-tools:pa39",cases=["expansions/derive-as-attribute",
+    "expansions/helper-without-derive","programs/helper-scope"],log="obj/pa45/host-tools-pa39")] if stage=="pa45" else [
+     dict(check="text:pa12",cases=[],log="obj/pa37/text-pa12")]
   row["stages"]=dict(stage=stage,passed=True,stage0_sha256=seed,artifact="lowir",optimization=3,
    stage1={"reused":True},stage2={"reused":True},ladder=dict(passed=True,through=23 if bad=="short" else 24),
    full_ladder=dict(passed=True,total=62),comparison=dict(bringup_records=0,outputs={"object":{"sha256":"o"}},linked_compiler={"sha256":"l"}),
@@ -152,6 +156,22 @@ sys.exit(int(not ok))
       calls: fs.readFileSync(path.join(cwd, "calls"), "utf8") };
   };
 }
+
+test("RustGM reports stage 1 ladder failures under the owning assignment and counts the gate once", t => {
+  const run = verificationFixture(t);
+  const final = run("stage", "pa45", "self-hosting");
+  assert.equal(final.code, 1, final.output);
+  assert.match(final.output, /pa45\/self-hosting: ERROR: stage 1 host-tools:pa39 failed/);
+  assert.match(final.output, /expansions\/derive-as-attribute, expansions\/helper-without-derive, programs\/helper-scope/);
+  assert.match(final.output, /log obj\/pa45\/host-tools-pa39/);
+  assert.match(final.output, /pa45\/course: FAIL \(3\/4\)/);
+  assert.match(final.output, /3 \/ 4 TESTS PASSED/);
+  assert.doesNotMatch(final.output, /RustGM check failed|^pa39\//m);
+  const early = run("stage", "pa37", "self-hosting");
+  assert.equal(early.code, 1, early.output);
+  assert.match(early.output, /pa37\/self-hosting: ERROR: stage 1 text:pa12 failed \(log obj\/pa37\/text-pa12\)/);
+  assert.match(early.output, /0 \/ 1 TESTS PASSED/);
+});
 
 test("RustGM guard refusal is ungraded even when receipt validation masks the diagnostic", t => {
   const run = verificationFixture(t);

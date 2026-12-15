@@ -306,6 +306,72 @@ const trace = ${JSON.stringify(trace)};
   assert.equal(state.threadId, "agy-conv-2");
 });
 
+test("an interrupted verification reuses its failure only for an unchanged clean checkout", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ralph-failed-verify-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const workdir = await initFixtureRepo(root);
+  const stateBaseDir = path.join(root, "state");
+  const config = path.join(root, "config.json");
+  const provider = path.join(root, "provider");
+  const check = path.join(root, "check");
+  await fs.writeFile(check, `#!/bin/bash
+set -eu
+echo checked >> "${root}/checks"
+echo '===== pa1 ====='
+if test -f pa1/done; then
+  echo '===== ALL TESTS PASSED SUCCESSFULLY! (4/4) ====='
+  exit 0
+fi
+score=1
+test ! -f pa1/committed || score=2
+test ! -f pa1/untracked || score=3
+echo "pa1/self-hosting: ERROR: stage 1 failed"
+echo "===== TEST SUMMARY: $score / 4 TESTS PASSED ====="
+exit 1
+`, { mode: 0o755 });
+  await fs.writeFile(provider, `#!/bin/bash
+set -eu
+cd "${workdir}"
+echo turn >> "${root}/turns"
+n=$(wc -l < "${root}/turns")
+cat > "${root}/prompt-$n"
+echo '{"type":"thread.started","thread_id":"11111111-1111-4111-8111-11111111111'$n'"}'
+echo '{"type":"turn.started"}'
+case $n in
+  1) ;; # Interrupted before editing.
+  2) touch pa1/committed; git add pa1/committed; git commit -qm partial ;;
+  3) touch pa1/untracked ;;
+  4) touch pa1/done; git add pa1; git commit -qm finish
+     echo '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":1}}'
+     exit 0 ;;
+esac
+echo '{"type":"turn.failed","error":{"message":"Blocked","codex_error_info":"content_policy"}}'
+`, { mode: 0o755 });
+  await fs.writeFile(config, JSON.stringify({
+    name: "failed-verify", provider: "codex", model: "fake", reasoningEffort: "high",
+    workdir, useExistingWorkdir: true, stateBaseDir, codexPath: provider, loopGoalsEnabled: false,
+    assignmentLayout: "rustgm", eventLogScope: "run", maxTurns: 4, initialStage: "pa1",
+    resourceLimits: false, sessionIsolation: false,
+    checks: { tests: { command: check, kind: "test", primary: true, required: true } },
+    phases: [{ name: "verify", checks: ["tests"] }],
+  }));
+  const run = spawnSync(process.execPath, [path.resolve("ralph.js")], {
+    encoding: "utf8", timeout: 30000,
+    env: { ...process.env, RALPH_CONFIG: config, CODEX_HOME: path.join(root, "codex") },
+  });
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  assert.equal((await fs.readFile(path.join(root, "checks"), "utf8")).trim().split("\n").length, 4);
+  for (const [turn, passed] of [[2, 1], [3, 2], [4, 3]]) {
+    assert.match(await fs.readFile(path.join(root, "prompt-" + turn), "utf8"), new RegExp(passed + "/4 tests passing"));
+  }
+  const log = path.join(stateBaseDir, "failed-verify-fake-high", "events", "run.jsonl");
+  const events = (await fs.readFile(log, "utf8")).trim().split("\n").map(JSON.parse);
+  const reused = events.filter(e => e.event?.action === "checks-reused");
+  assert.deepEqual(reused.map(e => e.turnNumber), [2]);
+  assert.equal(reused[0].event.phaseStatus.primaryCheck.reuseReason, "interrupted-turn");
+  assert.equal(reused[0].event.phaseStatus.allRequiredPassed, false);
+});
+
 test("consecutive safety stops preserve uncommitted checkpoint progress and honor safetyStopRecoveryMax", async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "ralph-checkpoint-safety-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));

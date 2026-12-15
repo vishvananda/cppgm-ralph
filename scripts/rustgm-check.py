@@ -178,6 +178,15 @@ def check_gate(stage, name, details, row, seed):
               f"compile only {len(part.get('compile_only', []))}, rejected {len(part.get('rejected', []))}")
     if not passed:
         for failure in failures:
+            # PA37/45 group stage 1 failures by ladder check. The entire
+            # self-hosting gate still contributes just one result to the grade.
+            if name == "self-hosting" and "check" in failure:
+                cases = ", ".join(failure.get("cases") or [])
+                detail = f" ({cases})" if cases else ""
+                log = failure.get("log") or row.get("ladder") or row.get("log")
+                print(f"{stage}/{name}: ERROR: stage 1 {failure['check']} failed{detail}"
+                      + (f" (log {log})" if log else ""), flush=True)
+                continue
             print(f"{stage}/{failure['case']}: ERROR: {str(failure.get('errors') or name)[:350]}")
         if not failures or row.get("error"):
             diagnostic = row.get("error") or row.get("diagnostic") or "required check failed"

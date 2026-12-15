@@ -507,10 +507,13 @@ async function main() {
       : null;
     const retryStorage = CONFIG.assignmentLayout === "rustgm" &&
       (state.activeTurn?.storageBlocked || state.lastExitCode === 75);
-    const phaseStatus = reuseLastChecksForNextTurn && !retryStorage
+    const interruptedChecks = !retryStorage && activeSafetyStopRecovery?.checks
+      ? await reuseInterruptedFailure(activeSafetyStopRecovery.checks, state, phase)
+      : null;
+    const phaseStatus = interruptedChecks ?? (reuseLastChecksForNextTurn && !retryStorage
       ? await reuseLatestPhaseChecksFromEventLog({ state, phase, threadId: activeThreadId,
         resumeTurnNumber: authenticationFailure ? state.activeTurn?.turnNumber : null })
-      : await runPhaseChecks(state, phase, phaseCheckReuse);
+      : await runPhaseChecks(state, phase, phaseCheckReuse));
     reuseLastChecksForNextTurn = false;
     phaseCheckReuse = null;
     const testStatus = phaseStatus.testStatus;
@@ -1070,6 +1073,14 @@ async function main() {
       pendingRecoveryNote = null;
     }
     log(`Ralph prompt: ${previewText(turnPrompt)}`);
+    // Only keep a failed primary test as context for an interrupted handoff.
+    // Never carry a pass, a storage refusal or a manually replayed grade forward.
+    const checkedHead = CONFIG.recoverOnSafetyStop && gitStatus.clean && !storageBlocked &&
+      (!phaseStatus.checksReusedFrom || interruptedChecks) &&
+      phaseStatus.primaryCheck?.kind === "test" && phaseStatus.primaryCheck.exitCode === 1 &&
+      phaseStatus.failedRequiredChecks.includes(phaseStatus.primaryCheck)
+      ? await cleanWorktreeHead() : null;
+    let turnStartRecord;
     let turn;
     let transientRetryAttempts = 0;
     let providerLimitRetryAttempts = 0;
@@ -1091,16 +1102,17 @@ async function main() {
           continueSession: Boolean(continueThreadId),
           turnNumber: turnNumber + 1,
         });
+        turnStartRecord = buildRalphPhaseStatusEventRecord({
+          phaseStatus,
+          agentProfile,
+          threadId: thread.id ?? activeThreadId,
+          turnNumber: turnNumber + 1,
+          action: "turn-start",
+        });
         turn = await collectStreamedTurn(events, {
           prompt: turnPrompt,
           preTurnEventRecords: [
-            buildRalphPhaseStatusEventRecord({
-              phaseStatus,
-              agentProfile,
-              threadId: thread.id ?? activeThreadId,
-              turnNumber: turnNumber + 1,
-              action: "turn-start",
-            }),
+            turnStartRecord,
             buildRalphTestStatusEventRecord({
               testStatus,
               threadId: thread.id ?? activeThreadId,
@@ -1185,6 +1197,7 @@ async function main() {
             previousTurnNumber: turnNumber + 1,
             phaseName: phase.name,
             cleanupOnly: cleanupOnlyTurn,
+            checks: checkedHead && turnStartRecord ? { head: checkedHead, record: turnStartRecord } : null,
           };
           turnNumber += 1;
           state.turnsCompleted = turnNumber;
@@ -3461,11 +3474,15 @@ async function autoCommitPassingChanges({ phase, phaseStatus, gitStatus }) {
   return getGitStatus(CONFIG.workdir);
 }
 
-async function rustGMStorageInstructions(recovery) {
+async function rustGMStorageStatus() {
   const adapter = shellEscape(path.join(RALPH_DIR, "scripts/rustgm-check.py"));
   const probe = await runCommand(`python3 -B ${adapter} storage`, CONFIG.workdir, { limitResources: true });
   if (probe.exitCode !== 0) throw new Error(`Cannot read the RustGM storage reserve. ${probe.output}`);
-  const space = JSON.parse(probe.output);
+  return JSON.parse(probe.output);
+}
+
+async function rustGMStorageInstructions(recovery) {
+  const space = await rustGMStorageStatus();
   if (!space) return ""; // Older export without a storage guard.
   const { freeGiB, reserveGiB } = space;
   const available = freeGiB - reserveGiB;
@@ -3650,6 +3667,27 @@ async function runPhaseChecks(state, phase, reuse = null) {
   };
 }
 
+async function cleanWorktreeHead() {
+  const status = await runCommand(
+    "git status --porcelain=v2 --branch --no-ahead-behind --untracked-files=normal", CONFIG.workdir,
+  );
+  if (status.exitCode !== 0 || /^(?!# ).+/m.test(status.output)) return null;
+  return status.output.match(/^# branch\.oid ([a-f0-9]+)$/m)?.[1] ?? null;
+}
+
+async function reuseInterruptedFailure({ head, record }, state, phase) {
+  const expected = buildPhaseCheckExpectation(state, phase);
+  if (!isCompatiblePhaseStatusRecord(record, expected) || await cleanWorktreeHead() !== head) return null;
+  if (CONFIG.assignmentLayout === "rustgm") {
+    const space = await rustGMStorageStatus();
+    if (space && space.freeGiB < space.reserveGiB) return null;
+  }
+  const status = buildReusedPhaseStatusFromRecord(record, expected, "interrupted-turn");
+  if (status.allRequiredPassed) return null;
+  log(`Reusing failed checks from interrupted turn ${record.turnNumber} at unchanged HEAD ${head}.`);
+  return status;
+}
+
 async function reuseLatestPhaseChecksFromEventLog({ state, phase, threadId, resumeTurnNumber = null }) {
   const expectation = buildPhaseCheckExpectation(state, phase);
   const eventLogPaths = await getEventLogPathsForCheckReuse(state, threadId);
@@ -3784,7 +3822,7 @@ function buildPhaseCheckResultMap(phaseStatus) {
   return resultsByKey;
 }
 
-function buildReusedPhaseStatusFromRecord(record, expectation) {
+function buildReusedPhaseStatusFromRecord(record, expectation, reason = "--reuse-last-checks") {
   const sourcePhaseStatus = record.event.phaseStatus;
   const sourceResultsByKey = buildPhaseCheckResultMap(sourcePhaseStatus);
   const results = [];
@@ -3800,7 +3838,7 @@ function buildReusedPhaseStatusFromRecord(record, expectation) {
     result.reusedFromTurnNumber = Number.isInteger(record.turnNumber) ? record.turnNumber : null;
     result.reusedFromAction = record.event?.action ?? null;
     result.reusedFromRecordedAt = record.recordedAt ?? null;
-    result.reuseReason = "--reuse-last-checks";
+    result.reuseReason = reason;
     if (result.testStatus && (entry.check.primary || !primaryTestStatus)) {
       primaryTestStatus = result.testStatus;
     }
