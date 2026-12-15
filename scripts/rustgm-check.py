@@ -4,9 +4,11 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,6 +21,44 @@ RALPH_ROOT = Path(__file__).resolve().parents[1]
 AUDIT_VENV = RALPH_ROOT / ".ralph/rustgm-audit-venv"
 AUDIT_PYTHON = AUDIT_VENV / "bin/python"
 SIZE_AUDIT = RALPH_ROOT / "examples/v5rust/rust_audit.py"
+GUARDED_GATES = {"host-tools", "hosted", "targets", "source-transport", "native"}
+STORAGE_REFUSAL = re.compile(r"^storage: Only ([\d.]+) GiB free; ([\d.]+) GiB required\.", re.MULTILINE)
+
+
+class StorageBlocked(Exception):
+    """A guard prevented the suite from running. There is no score for this gate."""
+
+
+def storage_status():
+    # Query the pinned grader with the same environment and filesystem as the checks.
+    scripts = Path("scripts").resolve()
+    if not (scripts / "storage.py").is_file():
+        return None
+    sys.path.insert(0, str(scripts))
+    try:
+        from storage import minimum_reserve
+        reserve = minimum_reserve()
+    finally:
+        sys.path.pop(0)
+    if not math.isfinite(reserve) or reserve < 0:
+        raise ValueError("invalid RustGM storage reserve")
+    return {"freeGiB": shutil.disk_usage(scripts.parent).free / 1024**3, "reserveGiB": reserve}
+
+
+def preflight_storage(plan, stages, mode, quick):
+    # Skip unguarded checks, including the PA38+ prior text pass. Check a full
+    # ladder before spending time rebuilding earlier stages for a blocked gate.
+    if not plan or quick:
+        return
+    for stage in stages:
+        scope = "ordinary" if mode == "progress" and stage == "pa45" else "full"
+        for gate in plan["stages"][stage][scope]:
+            if gate not in GUARDED_GATES:
+                continue
+            space = storage_status()
+            if space and space["freeGiB"] < space["reserveGiB"]:
+                raise StorageBlocked(stage, gate, space["freeGiB"], space["reserveGiB"])
+            return
 
 
 def run(command, env):
@@ -123,6 +163,12 @@ def check_gate(stage, name, details, row, seed):
     """Count cases only where the grader reports an exhaustive case inventory."""
     passed = row["passed"] is True
     failures = row["failures"]
+    # Space can fall below the reserve during the ladder. A guard refusal can
+    # also cause a secondary "missing receipt" error in the verification driver.
+    if name in GUARDED_GATES and not passed and row["status"] and not failures:
+        refusal = STORAGE_REFUSAL.search(row.get("diagnostic") or "")
+        if refusal:
+            raise StorageBlocked(stage, name, *map(float, refusal.groups()))
     if passed and (row["status"] != 0 or failures or row.get("error")):
         raise ValueError(f"{stage}/{name}: contradictory verification result")
     if name == "self-hosting" and passed:
@@ -207,6 +253,7 @@ def test(stage, mode):
     if quick:
         print("Deferred to verification: prior consumers, driver, self-hosting, host tools and native checks.")
         stages = [name for name in stages if "text" in plan["stages"][name]["full"]]
+    preflight_storage(plan, stages, mode, quick)
     env = os.environ.copy()
     for key in ("RUSTGM_TEST_APP", "RUSTGM_STAGE0", "PA37_WORK", "PA45_WORK", "MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS"):
         env.pop(key, None)
@@ -333,8 +380,12 @@ def main():
     flags.add_argument("--paths-only", action="store_true", help="validate release integration before migration")
     subcommands.add_parser("fmt").add_argument("--check", action="store_true")
     subcommands.add_parser("setup-audit")
+    subcommands.add_parser("storage")
     args = parser.parse_args()
     try:
+        if args.command == "storage":
+            print(json.dumps(storage_status()))
+            return 0
         if args.command == "audit":
             return audit(args.base, rustfmt=args.rustfmt, paths_only=args.paths_only)
         if args.command == "fmt":
@@ -344,6 +395,10 @@ def main():
         if not re.fullmatch(r"pa(?:[1-9]|[1-9][0-9])", args.stage):
             raise ValueError(f"invalid stage: {args.stage}")
         return test(args.stage, args.command)
+    except StorageBlocked as error:
+        stage, gate, free, reserve = error.args
+        print(f"RustGM storage blocked {stage}/{gate}: {free:.2f} GiB free, {reserve:g} GiB required", flush=True)
+        return os.EX_TEMPFAIL
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
         print(f"RustGM check failed: {error}", file=sys.stderr)
         return 1

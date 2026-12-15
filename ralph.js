@@ -505,15 +505,21 @@ async function main() {
     const activeSafetyStopRecovery = safetyStopRecovery && safetyStopRecovery.phaseName === phase.name
       ? safetyStopRecovery
       : null;
-    const phaseStatus = reuseLastChecksForNextTurn
+    const retryStorage = CONFIG.assignmentLayout === "rustgm" &&
+      (state.activeTurn?.storageBlocked || state.lastExitCode === 75);
+    const phaseStatus = reuseLastChecksForNextTurn && !retryStorage
       ? await reuseLatestPhaseChecksFromEventLog({ state, phase, threadId: activeThreadId,
         resumeTurnNumber: authenticationFailure ? state.activeTurn?.turnNumber : null })
       : await runPhaseChecks(state, phase, phaseCheckReuse);
     reuseLastChecksForNextTurn = false;
     phaseCheckReuse = null;
     const testStatus = phaseStatus.testStatus;
+    // A refused check has no score. Preserve the current checkpoint, progress
+    // baseline and verification target until the same checks can actually run.
+    const storageBlocked = phaseStatus.storageBlocked;
+    const baselineForNextCheck = storageBlocked ? state.lastTestStatus : testStatus;
     const previousPendingCheckpoint = state.pendingCheckpoint;
-    const pendingCheckpoint = updatePendingCheckpoint({
+    const pendingCheckpoint = storageBlocked ? previousPendingCheckpoint : updatePendingCheckpoint({
       pendingCheckpoint: previousPendingCheckpoint,
       phase: phase.name,
       stage: phaseStatus.stage,
@@ -558,7 +564,7 @@ async function main() {
     }
     const activeStageForTurn = getStateActiveStageAfterTest(testStatus);
     const activeSubsetForTurn = getStateActiveSubsetAfterTest(testStatus, state);
-    const computedCleanupOnlyTurn = phaseStatus.allRequiredPassed && !gitStatus.clean;
+    const computedCleanupOnlyTurn = Boolean(storageBlocked) || (phaseStatus.allRequiredPassed && !gitStatus.clean);
     const resumedTurnContext = resumeAgyGoal && state.activeTurn?.turnNumber === turnNumber + 1 &&
       state.activeTurn.phase === phase.name
       ? state.activeTurn
@@ -603,7 +609,7 @@ async function main() {
     // Only switch at a clean boundary. Keep the failed verification in the log
     // and give the repair its own progress baseline and checkpoint history.
     const repairStage = normalizeStageName(testStatus.failingStage);
-    if (phase.repairEarlierStages && !isSliceDriverMode() && !resumedTurnContext &&
+    if (!storageBlocked && phase.repairEarlierStages && !isSliceDriverMode() && !resumedTurnContext &&
         !activeSafetyStopRecovery && gitStatus.clean && repairStage &&
         TEST_STAGE_NAMES.includes(repairStage) &&
         stageNumber(repairStage) < stageNumber(phaseStatus.stage) &&
@@ -923,7 +929,7 @@ async function main() {
         );
         await appendRalphEventRecord(buildRalphTestStatusEventRecord({ testStatus, threadId, turnNumber }));
       }
-      state.lastTestStatus = testStatus;
+      state.lastTestStatus = baselineForNextCheck;
       state.lastExitCode = phaseStatus.allRequiredPassed
         ? 0 : phaseStatus.failedRequiredChecks[0]?.exitCode ?? testStatus.exitCode;
       state.activeStage = activeStageForTurn;
@@ -969,23 +975,29 @@ async function main() {
       thread = null;
     }
     const hadExistingThread = Boolean(activeThreadId);
-    const basePrompt =
-      cleanupOnlyTurn
+    const recovery = resumedTurnContext ? resumedTurnContext.storageBlocked : storageBlocked;
+    const storage = CONFIG.assignmentLayout === "rustgm" ? await rustGMStorageInstructions(recovery) : "";
+    const basePrompt = recovery
+      ? storageRecoveryTask(recovery, phaseStatus)
+      : cleanupOnlyTurn
         ? buildCleanWorktreePrompt(gitStatus, testStatus, turnNumber + 1, phase, phaseStatus)
         : turnNumber === 0 && !hadExistingThread
           ? buildInitialPrompt(testStatus, gitStatus, turnNumber + 1, phase, phaseStatus)
           : buildContinuePrompt(testStatus, gitStatus, turnNumber + 1, phase, phaseStatus);
-    const prompt = PRIVATE_WRITE_LAYOUT ? basePrompt + "\n\n" +
+    const privateStorage = PRIVATE_WRITE_LAYOUT ?
       `Storage: checkout and scratch share ${PRIVATE_WRITE_LAYOUT.root}` +
       (CONFIG.sessionIsolation.privateWriteMaxBytes != null
         ? ` (capacity ceiling ${CONFIG.sessionIsolation.privateWriteMaxBytes} bytes). ` : ". ") +
       "Temporary files and caches use the same budget; /tmp persists between turns. " +
       "$RALPH_ARTIFACT_DIR is writable. " +
-      "Ralph state is read-only." : basePrompt;
+      "Ralph state is read-only." : "";
+    const prompt = [basePrompt, storage, privateStorage].filter(Boolean).join("\n\n");
 
     let loopGoalEventRecord = null;
     if (CONFIG.loopGoalsEnabled) {
       const preparedGoal = await prepareLoopGoalForTurn({
+        storage,
+        recovery,
         threadId: activeThreadId,
         testStatus,
         gitStatus,
@@ -1016,7 +1028,7 @@ async function main() {
       eventLogPath: buildEventLogPath(activeThreadId),
       turnsCompleted: turnNumber,
       lastExitCode: phaseStatus.allRequiredPassed ? 0 : phaseStatus.failedRequiredChecks[0]?.exitCode ?? testStatus.exitCode,
-      lastTestStatus: testStatus,
+      lastTestStatus: baselineForNextCheck,
       activeStage: activeStageForTurn,
       activeSubset: activeSubsetForTurn,
       activePhase: phase.name,
@@ -1030,6 +1042,7 @@ async function main() {
         subset: activeSubsetForTurn,
         startedClean: gitStatus.clean,
         cleanupOnly: cleanupOnlyTurn,
+        ...(storageBlocked ? { storageBlocked } : {}),
         agent: agentProfile,
       },
       updatedAt: new Date().toISOString(),
@@ -1437,7 +1450,7 @@ async function main() {
       eventLogPath: buildEventLogPath(activeThreadId),
       turnsCompleted: turnNumber + 1,
       lastExitCode: phaseStatus.allRequiredPassed ? 0 : phaseStatus.failedRequiredChecks[0]?.exitCode ?? testStatus.exitCode,
-      lastTestStatus: testStatus,
+      lastTestStatus: baselineForNextCheck,
       activeStage: activeStageForTurn,
       activeSubset: activeSubsetForTurn,
       activePhase: phase.name,
@@ -1449,7 +1462,7 @@ async function main() {
     state.threadId = activeThreadId;
     state.threadAgent = activeThreadProfile;
     state.lastExitCode = phaseStatus.allRequiredPassed ? 0 : phaseStatus.failedRequiredChecks[0]?.exitCode ?? testStatus.exitCode;
-    state.lastTestStatus = testStatus;
+    state.lastTestStatus = baselineForNextCheck;
     state.activeStage = activeStageForTurn;
     state.activeSubset = activeSubsetForTurn;
     state.activePhase = phase.name;
@@ -2914,7 +2927,7 @@ function formatPhaseCheckResults(phaseStatus) {
     .map((check) => {
       const reuse = check.reused ? ", reused" : "";
       const skipped = check.skipped ? ", skipped" : "";
-      const status = check.skipped ? "skip" : check.passed ? "pass" : "fail";
+      const status = check.storageBlocked ? "blocked" : check.skipped ? "skip" : check.passed ? "pass" : "fail";
       const exitCode = check.exitCode == null ? "n/a" : check.exitCode;
       return `${check.name} ${status}${reuse}${skipped} (${exitCode})`;
     })
@@ -2942,6 +2955,7 @@ function formatPhaseChecksForTemplate(phase, stage, subset = null) {
 }
 
 function formatTestStatusSummary(testStatus) {
+  if (testStatus?.firstFailureKind === "storage") return testStatus.firstFailureLine;
   if (!testStatus || testStatus.stages.length === 0) {
     return `exit ${testStatus?.exitCode ?? "unknown"}`;
   }
@@ -3447,6 +3461,35 @@ async function autoCommitPassingChanges({ phase, phaseStatus, gitStatus }) {
   return getGitStatus(CONFIG.workdir);
 }
 
+async function rustGMStorageInstructions(recovery) {
+  const adapter = shellEscape(path.join(RALPH_DIR, "scripts/rustgm-check.py"));
+  const probe = await runCommand(`python3 -B ${adapter} storage`, CONFIG.workdir, { limitResources: true });
+  if (probe.exitCode !== 0) throw new Error(`Cannot read the RustGM storage reserve. ${probe.output}`);
+  const space = JSON.parse(probe.output);
+  if (!space) return ""; // Older export without a storage guard.
+  const { freeGiB, reserveGiB } = space;
+  const available = freeGiB - reserveGiB;
+  return [
+    `The RustGM grader requires ${reserveGiB} GiB free on the checkout filesystem. ` +
+      `This turn started with ${freeGiB.toFixed(2)} GiB free ` +
+      `(${Math.abs(available).toFixed(2)} GiB ${available < 0 ? "below" : "above"} the reserve).`,
+    "Leave room above the reserve for verification. Reclaim obsolete scratch and rebuildable caches " +
+      "on your own drive as needed. Preserve source, pinned inputs, active work and failure evidence. " +
+      "Keep the reserve in effect.",
+    ...(recovery ? [] : ["Run `python3 scripts/storage.py check` before large builds and again before handoff. " +
+      "If the guard blocks a command you run, clear space and retry it before interpreting results."]),
+  ].join(" ");
+}
+
+function storageRecoveryTask(reason, phaseStatus) {
+  return [
+    `Free build space for ${phaseStatus.phase} on ${phaseStatus.stage}. ${reason}.`,
+    "This turn is for storage cleanup only. Leave the compiler, tests, notes and tracked files unchanged.",
+    "Confirm that `python3 scripts/storage.py check` passes and report free space before and after cleanup.",
+    "Ralph will retry the interrupted checks. No assignment repair or commit is required.",
+  ].join("\n");
+}
+
 async function runPhaseChecks(state, phase, reuse = null) {
   const stage = resolveActiveTestStage(state);
   const subset = resolveActiveTestSubset(state, stage);
@@ -3530,6 +3573,25 @@ async function runPhaseChecks(state, phase, reuse = null) {
       resultsByName,
     });
     const outputPath = await writeCheckLog(check.name, run.output);
+    // Only the adapter's dedicated exit code AND diagnostic denote a refusal.
+    // Earlier successful checks cannot supply a grade for this incomplete run.
+    const storageBlocked = CONFIG.assignmentLayout === "rustgm" && run.exitCode === 75 &&
+      run.output.match(/^RustGM storage blocked pa\d+\/[\w-]+: [\d.]+ GiB free, [\d.]+ GiB required$/m)?.[0];
+    if (storageBlocked) {
+      const blocked = {
+        name: check.name, kind: check.kind, command: context.command, commandTemplate: context.template,
+        targetStage: stage, targetSubset: subset, exitCode: run.exitCode, passed: false,
+        required: check.required, primary: check.primary, outputPath, outputPreview: storageBlocked, storageBlocked,
+      };
+      const status = { ...buildGenericTestStatus(blocked, stage, subset),
+        testsTotal: 0, firstFailureKind: "storage", firstFailureLine: storageBlocked };
+      await fs.writeFile(TEST_LOG_PATH, run.output, "utf8");
+      return {
+        phase: phase.name, stage, subset, ...sliceInfo, storageBlocked, pendingCheckpoint,
+        checks: [...results, blocked], primaryCheck: blocked, testStatus: status,
+        failedRequiredChecks: [blocked], allRequiredPassed: false,
+      };
+    }
     const resultPassed = check.kind === "test"
       ? testCheckPassed({ check, context, run, testStatus })
       : run.exitCode === 0;
@@ -4200,6 +4262,8 @@ async function getGitStatus(cwd) {
 }
 
 async function prepareLoopGoalForTurn({
+  storage,
+  recovery,
   threadId,
   testStatus,
   gitStatus,
@@ -4228,7 +4292,9 @@ async function prepareLoopGoalForTurn({
     });
   }
 
-  const objective = buildLoopGoalObjective({ testStatus, gitStatus, turnNumber, phase, phaseStatus });
+  const task = recovery ? storageRecoveryTask(recovery, phaseStatus) :
+    buildLoopGoalObjective({ testStatus, gitStatus, turnNumber, phase, phaseStatus });
+  const objective = storage ? truncateGoalObjective(`${task}\n\n${storage}`) : task;
   if (agentProfile.provider !== "codex") {
     return prepareRalphLoopGoalForTurn({ threadId, turnNumber, agentProfile, objective });
   }
@@ -8138,6 +8204,7 @@ async function loadConfig() {
     workdir: explicitWorkdir
       ? path.resolve(process.cwd(), explicitWorkdir)
       : path.join(baseDir, runName),
+    assignmentLayout: fileConfig.assignmentLayout,
     testCommand: primaryCheck?.command ?? configuredTestCommand,
     checks,
     phases,
@@ -9304,6 +9371,7 @@ function normalizeActiveTurnState(value) {
     subset: normalizeTestSubset(value.subset),
     startedClean: value.startedClean === true,
     cleanupOnly: value.cleanupOnly === true,
+    ...(typeof value.storageBlocked === "string" ? { storageBlocked: value.storageBlocked } : {}),
     agent: normalizeAgentProfileState(value.agent),
     status: ["running", "failed"].includes(value.status) ? value.status : null,
     startedAt: typeof value.startedAt === "string" ? value.startedAt : null,

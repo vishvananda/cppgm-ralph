@@ -103,6 +103,9 @@ function verificationFixture(t) {
   write("export.json", JSON.stringify({ cases, source_commit: "export", verification: { schema: 1, driver, stages } }));
   write("Makefile", "all:\n\t@true\n");
   fs.mkdirSync(path.join(cwd, "scripts"));
+  write("scripts/storage.py", `import os
+def minimum_reserve(): return float(os.environ.get("FIXTURE_RESERVE","0"))
+`);
   fs.mkdirSync(path.join(cwd, "obj/student/release"), { recursive: true });
   write("obj/student/release/rustgm", "seed");
   write(driver, `import hashlib,json,sys,os
@@ -123,6 +126,11 @@ for gate in gates:
  failed=bad in (gate,stage)
  row=dict(gate=gate,status=int(failed),passed=not failed,failures=[],count=plan["gates"][gate]["count"],scope="filtered" if bad=="filtered" else "full")
  if failed and gate in ("text","host-tools"):row["failures"]=[{"case":"first","errors":["mismatch"]}]
+ if bad in ("guard","missing-receipt","real-failure") and gate=="host-tools":
+  row.update(passed=False,status=1,error="expected one fresh grader receipt")
+  if bad!="missing-receipt":
+   row["diagnostic"]="storage: Only 33.9 GiB free; 40 GiB required. Run make tidy first.\\n"
+  if bad=="real-failure":row["failures"]=[{"case":"actual","errors":["mismatch"]}]
  if gate=="self-hosting":
   row["stages"]=dict(stage=stage,passed=True,stage0_sha256=seed,artifact="lowir",optimization=3,
    stage1={"reused":True},stage2={"reused":True},ladder=dict(passed=True,through=23 if bad=="short" else 24),
@@ -136,14 +144,37 @@ report=dict(schema=1,mode=mode,stage=stage,required=full,selected=gates,deferred
 Path(arg("json-out")).write_text(json.dumps(report))
 sys.exit(int(not ok))
 `);
-  return (mode, stage, bad = "") => {
+  return (mode, stage, bad = "", reserve = "0") => {
     write("calls", "");
     const result = spawnSync("python3", [adapter, mode, stage], { cwd, encoding: "utf8",
-      env: { ...process.env, BAD: bad } });
+      env: { ...process.env, BAD: bad, FIXTURE_RESERVE: reserve } });
     return { code: result.status, output: result.stdout + result.stderr,
       calls: fs.readFileSync(path.join(cwd, "calls"), "utf8") };
   };
 }
+
+test("RustGM guard refusal is ungraded even when receipt validation masks the diagnostic", t => {
+  const run = verificationFixture(t);
+  const result = run("stage", "pa38", "guard");
+  assert.equal(result.code, 75, result.output);
+  assert.match(result.output, /RustGM storage blocked pa38\/host-tools: 33\.90 GiB free, 40 GiB required/);
+  assert.doesNotMatch(result.output, /0\/49|TEST SUMMARY|FAIL/);
+  for (const bad of ["missing-receipt", "real-failure"]) {
+    const failure = run("stage", "pa38", bad);
+    assert.equal(failure.code, 1);
+    assert.doesNotMatch(failure.output, /RustGM storage blocked/);
+  }
+});
+
+test("RustGM checks the pinned reserve before a guarded ladder and leaves text checks alone", t => {
+  const run = verificationFixture(t);
+  const blocked = run("through", "pa44", "", "999999");
+  assert.equal(blocked.code, 75, blocked.output);
+  assert.match(blocked.output, /pa38\/host-tools: .*999999 GiB required/);
+  assert.equal(blocked.calls, "");
+  assert.equal(run("stage", "pa1", "", "999999").code, 0);
+  assert.equal(run("prior", "pa44", "", "999999").code, 0);
+});
 
 test("RustGM prior at PA45 exercises every earlier text suite and explicitly defers heavy checks", t => {
   const run = verificationFixture(t);

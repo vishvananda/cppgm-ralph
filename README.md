@@ -527,6 +527,21 @@ from the Ralph repository if the audit environment is missing.
 
 #### Verification and repairs
 
+Every RustGM turn includes the free space on the checkout filesystem and
+the minimum required by the installed grader. Run `python3 scripts/storage.py
+check` from the student checkout before large builds and before handoff.
+Keep enough additional space for the next verification. The adapter's
+`storage` command reports both numbers in GiB, including any configured
+override of the local 40 GiB default.
+
+Before a ladder that includes guarded gates, Ralph checks the reserve.
+If a guard refuses to run, including midway through verification, the
+adapter returns exit 75 with the blocked gate and disk figures. Ralph
+asks the worker to reclaim its own obsolete build outputs, then reruns
+the checks for the same phase and assignment. The refusal contributes
+no case count and preserves the progress baseline, pending checkpoint
+and verification target. A missing receipt alone remains a failed check.
+
 Run `python3 /path/to/cppgm-ralph/scripts/rustgm-check.py COMMAND paN` from
 the checkout. The adapter builds the seed once before dispatching to the
 export's driver. It reads fresh JSON reports and uses the published gate

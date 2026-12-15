@@ -30,7 +30,7 @@ test("RustGM upgrade requalifies the last completed stage with fresh progress", 
   assert.throws(() => upgrade({ ...past, activeTurn: { turnNumber: 326 } }), /interrupted turn/);
 });
 
-test("RustGM requalification repairs only broken stages and resumes verification across a restart", t => {
+function rolloutFixture(t) {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "ralph-rustgm-rollout-"));
   t.after(() => fs.rmSync(work, { recursive: true, force: true }));
   const config = JSON.parse(python(`print(json.dumps(config_for("v1sol", pathlib.Path(sys.argv[2]),
@@ -46,6 +46,8 @@ test("RustGM requalification repairs only broken stages and resumes verification
     fs.writeFileSync(path.join(cwd, "pa" + i, "README.md"), "test");
   }
   const git = (...args) => execFileSync("git", args, { cwd });
+  fs.mkdirSync(path.join(cwd, "scripts"));
+  fs.writeFileSync(path.join(cwd, "scripts/storage.py"), "def minimum_reserve(): return 40.0\n");
   git("init", "-q");
   git("add", ".");
   git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "fixture");
@@ -67,6 +69,12 @@ set -eu
 cd "${work}"
 echo "$@" >> checks
 if [[ "$1" == prior || "$1" == audit ]]; then exit 0; fi
+if [[ -f blocked ]]; then
+  echo "===== pa1 ====="
+  echo "pa1/course: running 49 tests"
+  echo "RustGM storage blocked pa1/host-tools: 33.90 GiB free, 40 GiB required"
+  exit 75
+fi
 n=${"${2#pa}"}
 i=$n
 if [[ "$1" == through ]]; then i=1; fi
@@ -91,7 +99,11 @@ echo "===== ALL TESTS PASSED SUCCESSFULLY! ($total/$total) ====="
   fs.writeFileSync(runner, `import fs from "node:fs";
 const state = JSON.parse(fs.readFileSync("${statePath}"));
 fs.appendFileSync("${file("turns")}", state.activeStage + " " + state.activePhase + "\\n");
-fs.writeFileSync("${work}/fixed-" + state.activeStage, "ok");
+if (state.activeTurn.storageBlocked) {
+  fs.unlinkSync("${file("blocked")}");
+} else {
+  fs.writeFileSync("${work}/fixed-" + state.activeStage, "ok");
+}
 const emit = record => process.stdout.write(JSON.stringify(record) + "\\n");
 emit({ type: "driver.started", sessionId: "fixture" });
 emit({ type: "model.start" });
@@ -109,6 +121,11 @@ emit({ type: "driver.completed", usage: { inputTokens: 1, outputTokens: 1 } });
     });
     return { status: result.status, output: result.stdout + result.stderr };
   };
+  return { run, state, file, stateDir, base, statePath };
+}
+
+test("RustGM requalification repairs only broken stages and resumes verification across a restart", t => {
+  const { run, state, file, stateDir, base, statePath } = rolloutFixture(t);
   const queued = run(3);
   assert.match(queued.output, /Repairing pa1 before repeating verify for pa3/);
   assert.equal(state().repairBase, base);
@@ -144,4 +161,60 @@ emit({ type: "driver.completed", usage: { inputTokens: 1, outputTokens: 1 } });
     .map(e => e.event.phaseStatus.repairFor), ["pa3", "pa3", "pa3", "pa3", undefined]);
   assert.deepEqual(fs.readFileSync(file("checks"), "utf8").split("\n").filter(x => x.startsWith("through")),
     ["through pa3", "through pa3", "through pa3", "through pa4"]);
+});
+
+test("RustGM storage cleanup retries verification at the same target without a repair audit", t => {
+  const { run, state, file, stateDir } = rolloutFixture(t);
+  for (const name of ["blocked", "fixed-pa1", "fixed-pa2"]) fs.writeFileSync(file(name), "");
+  const first = run(4);
+  assert.doesNotMatch(first.output, /Repairing pa1|0\/49/);
+  assert.equal(state().activeStage, "pa4", first.output);
+  assert.equal(state().pendingVerification, null);
+  assert.equal(state().activePhase, "audit");
+  const second = run(6);
+  assert.equal(second.status, 0, second.output);
+  assert.equal(fs.readFileSync(file("turns"), "utf8"), "pa3 verify\npa4 audit\n");
+  assert.deepEqual(fs.readFileSync(file("checks"), "utf8").split("\n").filter(x => x.startsWith("through")),
+    ["through pa3", "through pa3", "through pa4"]);
+  const events = fs.readFileSync(path.join(stateDir, "events/run.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  const blocked = events.find(e => e.event.phaseStatus?.storageBlocked).event.phaseStatus;
+  assert.equal(blocked.testStatus.failingStage, null);
+  assert.equal(blocked.testStatus.testsTotal, 0);
+  assert.deepEqual(blocked.testStatus.stages, []);
+  const prompts = events.filter(e => e.eventType === "ralph.prompt").map(e => e.event.prompt);
+  const goals = events.filter(e => e.eventType === "ralph.goal" && e.event.action === "set").map(e => e.event.goal.objective);
+  for (const [cleanup, audit] of [prompts, goals]) {
+    assert.match(cleanup, /storage cleanup only/);
+    assert.match(cleanup, /33.90 GiB free, 40 GiB required/);
+    assert.doesNotMatch(audit, /storage cleanup only/);
+    for (const text of [cleanup, audit]) {
+      assert.match(text, /grader requires 40 GiB free/);
+      assert.match(text, /started with \d+\.\d+ GiB free/);
+      assert.match(text, /python3 scripts\/storage.py check/);
+    }
+  }
+});
+
+test("A blocked optional progress gate preserves the original pending repair and checkpoint", t => {
+  const { run, state, file, stateDir, statePath, base } = rolloutFixture(t);
+  const baseline = { targetStage: "pa1", failingStage: "pa1", exitCode: 1,
+    stages: [{ name: "pa1", passed: 25, total: 49, status: "fail" }] };
+  const checkpoint = { phase: "implement", stage: "pa1", subset: null, baselinePassed: 25,
+    achievedPassed: 28, total: 49, createdTurnNumber: 3, updatedTurnNumber: 3 };
+  fs.writeFileSync(statePath, JSON.stringify({
+    activeStage: "pa1", activePhase: "implement", pendingVerification: "pa3", repairBase: base,
+    lastTestStatus: baseline, pendingCheckpoint: checkpoint, turnsCompleted: 3,
+  }));
+  fs.writeFileSync(file("blocked"), "");
+  fs.writeFileSync(path.join(stateDir, "stop-after-turn"), "");
+  const stopped = run(5);
+  assert.equal(stopped.status, 0, stopped.output);
+  assert.match(stopped.output, /stageTests blocked/);
+  assert.equal(state().lastExitCode, 75);
+  assert.equal(state().pendingVerification, "pa3");
+  assert.equal(state().repairBase, base);
+  assert.deepEqual(state().lastTestStatus, baseline);
+  assert.deepEqual(state().pendingCheckpoint, checkpoint);
+  assert.equal(state().phaseAttempted, false);
+  assert.equal(fs.existsSync(file("turns")), false);
 });
