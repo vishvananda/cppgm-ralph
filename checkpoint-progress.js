@@ -6,7 +6,7 @@ function normalizedCount(value) {
   return Number.isInteger(value) && value >= 0 ? value : null;
 }
 
-function stageSnapshot(testStatus, stage) {
+export function stageSnapshot(testStatus, stage) {
   const entry = (testStatus?.stages ?? []).find((candidate) => candidate?.name === stage);
   if (!entry) {
     return null;

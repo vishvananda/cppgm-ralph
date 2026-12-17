@@ -192,12 +192,14 @@ test("RustGM storage cleanup retries verification at the same target without a r
     assert.match(cleanup, /storage cleanup only/);
     assert.match(cleanup, /33.90 GiB free, 40 GiB required/);
     assert.doesNotMatch(audit, /storage cleanup only/);
-    for (const text of [cleanup, audit]) {
-      assert.match(text, /grader requires 40 GiB free/);
-      assert.match(text, /started with \d+\.\d+ GiB free/);
-      assert.match(text, /python3 scripts\/storage.py check/);
-    }
+    assert.match(cleanup, /grader requires 40 GiB free/);
+    assert.match(cleanup, /started with \d+\.\d+ GiB free/);
   }
+  // Storage guidance rides in every turn prompt; the graded goal carries it
+  // only when storage recovery is the task.
+  assert.match(prompts[1], /grader requires 40 GiB free/);
+  assert.match(prompts[1], /python3 scripts\/storage.py check/);
+  assert.doesNotMatch(goals[1], /grader requires/);
 });
 
 test("A blocked optional progress gate preserves the original pending repair and checkpoint", t => {

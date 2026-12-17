@@ -25,8 +25,16 @@ import {
   evaluateStageProgress,
   normalizePendingCheckpoint,
   pendingCheckpointForTarget,
+  stageSnapshot,
   updatePendingCheckpoint,
 } from "./checkpoint-progress.js";
+import {
+  describeGateCommand,
+  describeProgressCondition,
+  formatGateReport,
+  normalizeProgressPace,
+  turnElapsedMinutes,
+} from "./progress-gate.js";
 import {
   checkpointReviewDue,
   checkpointReviewStateForTarget,
@@ -320,6 +328,10 @@ function buildThreadOptions(agentProfile) {
 }
 
 async function main() {
+  if (process.argv[2] === "gate") {
+    await runGateCommand();
+    return;
+  }
   installProcessSignalHandlers();
   CONFIG = await loadConfig();
   PRIVATE_WRITE_LAYOUT = preparePrivateWriteDirectory({
@@ -2825,7 +2837,10 @@ function formatPendingCheckpoint(value) {
 function buildModelValidationLines({ testStatus, phaseStatus = null }) {
   const requiredChecks = phaseStatus?.checks?.filter((check) => check.required) ?? [];
   if (requiredChecks.length > 0) {
-    return requiredChecks.flatMap((check) => buildCheckValidationLines(check, phaseStatus));
+    return [
+      ...requiredChecks.flatMap((check) => buildCheckValidationLines(check, phaseStatus)),
+      ...describeGateCommand(buildGateCommand()),
+    ];
   }
 
   const primaryCheck = phaseStatus?.primaryCheck;
@@ -2882,7 +2897,8 @@ function buildCheckValidationLines(check, phaseStatus) {
     return lines;
   }
   if (isCurrentStageProgressCheck(check)) {
-    const lines = [
+    const progressLines = buildProgressConditionLines(check, phaseStatus);
+    const lines = progressLines ?? [
       `- ${check.name} [${status}]: ${currentStageProgressValidationDescription(check)}.`,
     ];
     if (check.skipped) {
@@ -2902,6 +2918,95 @@ function buildCheckValidationLines(check, phaseStatus) {
   return !check.passed && check.outputPath
     ? [line, `  Failure log: \`${check.outputPath}\``]
     : [line];
+}
+
+// Turn-start numbers for the progress gate, so the provider's goal grader can
+// verify the handoff from the transcript alone.
+function buildProgressConditionLines(check, phaseStatus) {
+  const stage = normalizeStageName(phaseStatus?.stage);
+  if (!stage || check.skipped) {
+    return null;
+  }
+  const { mode, sourceCheckName } = parseCurrentStageProgressOptions(check.command ?? "");
+  const checks = phaseStatus?.checks ?? [];
+  const source = sourceCheckName
+    ? checks.find((candidate) => candidate.name === sourceCheckName)
+    : [...checks].reverse().find((candidate) => candidate.testStatus && findTestStatusStage(candidate.testStatus, stage));
+  const baseline = stageSnapshot(source?.testStatus ?? phaseStatus?.testStatus, stage);
+  if (baseline?.complete) {
+    return null;
+  }
+  return describeProgressCondition({
+    checkName: check.name,
+    stage,
+    mode,
+    baseline,
+    stageCommand: source?.command ?? null,
+    minTurnMinutes: mode === "improve" ? CONFIG.progressPace?.minTurnMinutes ?? null : null,
+  });
+}
+
+function buildGateCommand() {
+  return [
+    `RALPH_CONFIG=${shellEscape(CONFIG_PATH)}`,
+    shellEscape(process.execPath),
+    shellEscape(path.join(RALPH_DIR, "ralph.js")),
+    "gate",
+  ].join(" ");
+}
+
+// `ralph.js gate`: rerun the active phase checks inside a provider turn and
+// report Ralph's handoff verdict. Reads Ralph state; writes only to a scratch
+// directory under TMPDIR, so it works in the read-only session sandbox.
+async function runGateCommand() {
+  CONFIG = await loadConfig();
+  CONFIG.resourceLimits = { ...(CONFIG.resourceLimits ?? {}), enabled: false };
+  PRIVATE_WRITE_LAYOUT = null;
+  PROMPT_PARTIALS = await loadPromptPartials();
+  const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "ralph-gate-"));
+  STATE_PATH = path.join(CONFIG.stateDir, "state.json");
+  TEST_LOG_PATH = path.join(scratch, "last-test.log");
+  CHECK_LOG_DIR_PATH = path.join(scratch, "checks");
+  EVENTS_DIR_PATH = path.join(scratch, "events");
+  LIMIT_WAIT_PATH = path.join(scratch, "limit-wait.json");
+  const state = await loadState();
+  const phase = resolveActivePhase(state);
+  const phaseStatus = await runPhaseChecks(state, phase);
+  const stage = normalizeStageName(phaseStatus.stage);
+  const progressCheck = phaseStatus.checks.find((check) => isCurrentStageProgressCheck(check) && !check.skipped);
+  let progress = null;
+  let progressMode = null;
+  if (progressCheck && stage) {
+    const { mode, sourceCheckName } = parseCurrentStageProgressOptions(progressCheck.command ?? "");
+    const source = sourceCheckName
+      ? phaseStatus.checks.find((check) => check.name === sourceCheckName)
+      : [...phaseStatus.checks].reverse().find((check) => check.testStatus);
+    progress = evaluateStageProgress({
+      baselineTestStatus: state.lastTestStatus,
+      currentTestStatus: source?.testStatus,
+      stage,
+      mode,
+    });
+    progressMode = mode;
+    if (!progress.baseline || !progress.current) {
+      progress = null;
+    }
+  }
+  process.stdout.write(`${formatGateReport({
+    runName: CONFIG.runName,
+    phase: phase.name,
+    stage,
+    turnNumber: state.activeTurn?.turnNumber ?? state.turnsCompleted + 1,
+    checks: phaseStatus.checks,
+    allRequiredPassed: phaseStatus.allRequiredPassed,
+    storageBlocked: phaseStatus.storageBlocked ?? null,
+    progress,
+    progressMode,
+    minTurnMinutes: CONFIG.progressPace?.minTurnMinutes ?? null,
+    elapsedMinutes: turnElapsedMinutes(state.activeTurn?.startedAt),
+    logDir: scratch,
+  })}\n`);
+  process.exitCode = phaseStatus.allRequiredPassed ? 0 : 1;
 }
 
 function isPriorStageSubsetCheck(check) {
@@ -4332,7 +4437,9 @@ async function prepareLoopGoalForTurn({
 
   const task = recovery ? storageRecoveryTask(recovery, phaseStatus) :
     buildLoopGoalObjective({ testStatus, gitStatus, turnNumber, phase, phaseStatus });
-  const objective = storage ? truncateGoalObjective(`${task}\n\n${storage}`) : task;
+  // Storage guidance rides in the turn prompt. Keep it out of the graded
+  // condition unless storage recovery is the task itself.
+  const objective = storage && recovery ? truncateGoalObjective(`${task}\n\n${storage}`) : task;
   if (agentProfile.provider !== "codex") {
     return prepareRalphLoopGoalForTurn({ threadId, turnNumber, agentProfile, objective });
   }
@@ -8404,6 +8511,7 @@ async function loadConfig() {
     codexHome,
     sessionIsolation: validatedSessionIsolation,
     resourceLimits,
+    progressPace: normalizeProgressPace(fileConfig.progressPace),
   };
 }
 
