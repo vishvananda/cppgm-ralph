@@ -13,6 +13,10 @@ import {
   writePersistedLimitWait,
 } from "../provider-limit-wait.js";
 
+// Hang guard for a full Ralph run. The suite starts dozens of these at once,
+// so keep it far above the few seconds a run takes on an idle machine.
+const RALPH_RUN_TIMEOUT_MS = 120_000;
+
 const REPO_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 test("Codex reset timestamps accept ordinal dates", () => {
@@ -129,7 +133,7 @@ test("a persisted Codex limit resumes the same turn and reuses its checks", asyn
   const second = spawnSync(
     process.execPath,
     [path.join(REPO_ROOT, "ralph.js"), "--ignore-limit-wait"],
-    { cwd: REPO_ROOT, env, encoding: "utf8", timeout: 20_000 },
+    { cwd: REPO_ROOT, env, encoding: "utf8", timeout: RALPH_RUN_TIMEOUT_MS },
   );
   assert.equal(second.status, 0, `Ralph failed\nstdout:\n${second.stdout}\nstderr:\n${second.stderr}`);
   assert.equal(fs.existsSync(waitPath), false);

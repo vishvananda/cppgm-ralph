@@ -7,6 +7,10 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+// Hang guard for a full Ralph run. The suite starts dozens of these at once,
+// so keep it far above the few seconds a run takes on an idle machine.
+const RALPH_RUN_TIMEOUT_MS = 120_000;
+
 const REPO_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 test("a stage-specific checkpoint phase replaces the default review for that stage", async (t) => {
@@ -122,7 +126,7 @@ test("a stage-specific checkpoint phase replaces the default review for that sta
       RALPH_SESSION_ISOLATION: "0",
     },
     encoding: "utf8",
-    timeout: 20_000,
+    timeout: RALPH_RUN_TIMEOUT_MS,
   });
   assert.equal(run.status, 0, `Ralph failed\nstdout:\n${run.stdout}\nstderr:\n${run.stderr}`);
 
@@ -169,7 +173,7 @@ test("checkpointPhases must name configured phases for pa stages", async (t) => 
       cwd: REPO_ROOT,
       env: { ...process.env, RALPH_CONFIG: configPath, RALPH_RESOURCE_LIMITS: "0", RALPH_SESSION_ISOLATION: "0" },
       encoding: "utf8",
-      timeout: 20_000,
+      timeout: RALPH_RUN_TIMEOUT_MS,
     });
     assert.notEqual(run.status, 0, run.stdout);
     assert.match(`${run.stdout}\n${run.stderr}`, message);

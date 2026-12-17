@@ -5,6 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
+// Hang guard for a full Ralph run. The suite starts dozens of these at once,
+// so keep it far above the few seconds a run takes on an idle machine.
+const RALPH_RUN_TIMEOUT_MS = 120_000;
+
 for (const variant of ['simple', 'report-guarded', 'post-guarded', 'counter-guarded', 'file-guarded', 'flag-pattern', 'inception']) test(`a successful response with a ${variant} self-wait returns to goal verification and external checks`,
   { skip: process.platform !== 'linux' }, t => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ralph-response-watchdog-'));
@@ -63,7 +67,7 @@ poll.on('exit',()=>{
       sessionIsolation: false, resourceLimits: false,
     }));
     const run = spawnSync(process.execPath, ['ralph.js'], {
-      cwd: path.resolve(import.meta.dirname, '..'), encoding: 'utf8', timeout: 20_000,
+      cwd: path.resolve(import.meta.dirname, '..'), encoding: 'utf8', timeout: RALPH_RUN_TIMEOUT_MS,
       env: { ...process.env, RALPH_CONFIG: config, RALPH_CLAUDE_RESPONSE_GRACE_MS: '30',
         RALPH_SESSION_ISOLATION: '0', RALPH_RESOURCE_LIMITS: '0' },
     });

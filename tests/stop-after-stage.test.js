@@ -7,6 +7,10 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+// Hang guard for a full Ralph run. The suite starts dozens of these at once,
+// so keep it far above the few seconds a run takes on an idle machine.
+const RALPH_RUN_TIMEOUT_MS = 120_000;
+
 const RALPH_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 test("stopAfterStage waits for PA7 audit and leaves PA8 ready to resume", async (t) => {
@@ -67,7 +71,7 @@ emit({ type: "driver.completed", usage: { inputTokens: 1, outputTokens: 1 } });
   const run = () => {
     fs.writeFileSync(configPath, JSON.stringify(config));
     const result = spawnSync(process.execPath, [path.join(RALPH_ROOT, "ralph.js")], {
-      cwd: RALPH_ROOT, encoding: "utf8", timeout: 30_000,
+      cwd: RALPH_ROOT, encoding: "utf8", timeout: RALPH_RUN_TIMEOUT_MS,
       env: { ...process.env, RALPH_CONFIG: configPath, RALPH_RESOURCE_LIMITS: "0" },
     });
     return { status: result.status, output: `${result.stdout ?? ""}${result.stderr ?? ""}` };
@@ -146,7 +150,7 @@ emit({ type: "driver.completed", usage: { inputTokens: 1, outputTokens: 1 } });
   const run = () => {
     fs.writeFileSync(configPath, JSON.stringify(config));
     const result = spawnSync(process.execPath, [path.join(RALPH_ROOT, "ralph.js")], {
-      cwd: RALPH_ROOT, encoding: "utf8", timeout: 30_000,
+      cwd: RALPH_ROOT, encoding: "utf8", timeout: RALPH_RUN_TIMEOUT_MS,
       env: { ...process.env, RALPH_CONFIG: configPath, RALPH_RESOURCE_LIMITS: "0" },
     });
     assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);

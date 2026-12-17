@@ -7,6 +7,10 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { main as exportViz } from "../scripts/export-viz-static.js";
 
+// Hang guard for a full Ralph run. The suite starts dozens of these at once,
+// so keep it far above the few seconds a run takes on an idle machine.
+const RALPH_RUN_TIMEOUT_MS = 120_000;
+
 const RALPH_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 test("Strands completes and exports a Ralph turn with goal, command output, and usage", async (t) => {
@@ -75,7 +79,7 @@ emit({ type: 'driver.completed', usage: { inputTokens: 100, outputTokens: 12 } }
     cwd: RALPH_ROOT,
     env: { ...process.env, OPENAI_API_KEY: "must-not-pass", RALPH_CONFIG: configPath,
       RALPH_RESOURCE_LIMITS: "0" },
-    encoding: "utf8", timeout: 20_000,
+    encoding: "utf8", timeout: RALPH_RUN_TIMEOUT_MS,
   });
   assert.equal(run.status, 0, `Ralph failed\nstdout:\n${run.stdout}\nstderr:\n${run.stderr}`);
   const trace = JSON.parse(await fs.readFile(tracePath, "utf8"));

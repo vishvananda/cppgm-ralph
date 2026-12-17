@@ -7,6 +7,10 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+// Hang guard for a full Ralph run. The suite starts dozens of these at once,
+// so keep it far above the few seconds a run takes on an idle machine.
+const RALPH_RUN_TIMEOUT_MS = 120_000;
+
 const REPO_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 test("a blocked implementation checkpoint enters audit after recovery preserves progress", async (t) => {
@@ -130,7 +134,7 @@ test("a blocked implementation checkpoint enters audit after recovery preserves 
       RALPH_SESSION_ISOLATION: "0",
     },
     encoding: "utf8",
-    timeout: 20_000,
+    timeout: RALPH_RUN_TIMEOUT_MS,
   });
   assert.equal(run.status, 0, `Ralph failed\nstdout:\n${run.stdout}\nstderr:\n${run.stderr}`);
 

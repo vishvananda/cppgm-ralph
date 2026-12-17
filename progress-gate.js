@@ -62,7 +62,8 @@ export function describeProgressCondition({
   } else {
     lines.push(
       `- ${checkName} [turn start: ${counts}]: partial progress satisfies this check. At handoff ${label} ` +
-        `has fewer than ${plural(failed, "failure")} with all ${total} tests still counted, and earlier PAs pass.`,
+        `has fewer than ${plural(failed, "failure")} with all ${total} tests still counted, and earlier PAs pass. ` +
+        "Adding passing tests while retaining every existing failure does not count as checkpoint progress.",
     );
     if (minTurnMinutes) {
       lines.push(

@@ -8,6 +8,10 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { ClaudeGoalFeedback } from "../claude-goal-compaction.js";
 
+// Hang guard for a full Ralph run. The suite starts dozens of these at once,
+// so keep it far above the few seconds a run takes on an idle machine.
+const RALPH_RUN_TIMEOUT_MS = 120_000;
+
 const REPO_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 test("a rejection outside the window starts a new pair and a boundary resets the clock", () => {
@@ -102,7 +106,7 @@ async function runClaudeGoal(t, scenario, config = {}) {
       RALPH_SESSION_ISOLATION: "0",
     },
     encoding: "utf8",
-    timeout: 20_000,
+    timeout: RALPH_RUN_TIMEOUT_MS,
   });
   assert.equal(
     run.status,
@@ -279,7 +283,7 @@ if (input.trim() === "/goal clear") {
     cwd: REPO_ROOT,
     env,
     encoding: "utf8",
-    timeout: 20_000,
+    timeout: RALPH_RUN_TIMEOUT_MS,
   });
   assert.equal(
     firstRun.status,
@@ -289,7 +293,7 @@ if (input.trim() === "/goal clear") {
   const resumedRun = spawnSync(
     process.execPath,
     [path.join(REPO_ROOT, "ralph.js"), "--continue", "--reuse-last-checks"],
-    { cwd: REPO_ROOT, env, encoding: "utf8", timeout: 20_000 },
+    { cwd: REPO_ROOT, env, encoding: "utf8", timeout: RALPH_RUN_TIMEOUT_MS },
   );
   assert.equal(
     resumedRun.status,

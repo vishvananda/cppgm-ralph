@@ -6,6 +6,10 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+// Hang guard for a full Ralph run. The suite starts dozens of these at once,
+// so keep it far above the few seconds a run takes on an idle machine.
+const RALPH_RUN_TIMEOUT_MS = 120_000;
+
 const root = fileURLToPath(new URL("../", import.meta.url));
 const installer = path.join(root, "scripts/configure-rustgm-v1.py");
 function python(code, ...args) {
@@ -116,7 +120,7 @@ emit({ type: "driver.completed", usage: { inputTokens: 1, outputTokens: 1 } });
   const run = maxTurns => {
     fs.writeFileSync(file("v1sol.config.json"), JSON.stringify({ ...config, maxTurns }));
     const result = spawnSync(process.execPath, [path.join(root, "ralph.js")], {
-      cwd: root, encoding: "utf8", timeout: 30000,
+      cwd: root, encoding: "utf8", timeout: RALPH_RUN_TIMEOUT_MS,
       env: { ...process.env, HOME: work, RALPH_CONFIG: file("v1sol.config.json"), RALPH_RESOURCE_LIMITS: "0" },
     });
     return { status: result.status, output: result.stdout + result.stderr };

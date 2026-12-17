@@ -8,6 +8,10 @@ import { AgyEventConverter } from "../agy-events.js";
 import { isCodexProviderInterruption } from "../codex-provider-recovery.js";
 import { isSafetyStop } from "../provider-safety-stop.js";
 
+// Hang guard for a full Ralph run. The suite starts dozens of these at once,
+// so keep it far above the few seconds a run takes on an idle machine.
+const RALPH_RUN_TIMEOUT_MS = 120_000;
+
 function initFixtureRepo(root) {
   const workdir = path.join(root, "work");
   const remote = path.join(root, "remote.git");
@@ -190,7 +194,7 @@ const trace = ${JSON.stringify(trace)};
   const run = spawnSync(process.execPath, [path.resolve("ralph.js")], {
     cwd: path.resolve("."),
     encoding: "utf8",
-    timeout: 20_000,
+    timeout: RALPH_RUN_TIMEOUT_MS,
     env: { ...process.env, RALPH_CONFIG: configPath, RALPH_RESOURCE_LIMITS: "0", RALPH_SESSION_ISOLATION: "0" },
   });
   assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
@@ -285,7 +289,7 @@ const trace = ${JSON.stringify(trace)};
   const run = spawnSync(process.execPath, [path.resolve("ralph.js")], {
     cwd: path.resolve("."),
     encoding: "utf8",
-    timeout: 20_000,
+    timeout: RALPH_RUN_TIMEOUT_MS,
     env: { ...process.env, RALPH_CONFIG: configPath, RALPH_RESOURCE_LIMITS: "0", RALPH_SESSION_ISOLATION: "0" },
   });
   assert.equal(run.status, 0, `${run.stdout}\n${run.stderr}`);
@@ -356,7 +360,7 @@ echo '{"type":"turn.failed","error":{"message":"Blocked","codex_error_info":"con
     phases: [{ name: "verify", checks: ["tests"] }],
   }));
   const run = spawnSync(process.execPath, [path.resolve("ralph.js")], {
-    encoding: "utf8", timeout: 30000,
+    encoding: "utf8", timeout: RALPH_RUN_TIMEOUT_MS,
     env: { ...process.env, RALPH_CONFIG: config, CODEX_HOME: path.join(root, "codex") },
   });
   assert.equal(run.status, 0, run.stdout + run.stderr);
@@ -498,7 +502,7 @@ const workdir = ${JSON.stringify(workdir)};
   const capped = spawnSync(process.execPath, [path.resolve("ralph.js")], {
     cwd: path.resolve("."),
     encoding: "utf8",
-    timeout: 20_000,
+    timeout: RALPH_RUN_TIMEOUT_MS,
     env: {
       ...process.env,
       RALPH_CONFIG: configPath,
@@ -519,7 +523,7 @@ const workdir = ${JSON.stringify(workdir)};
   const run = spawnSync(process.execPath, [path.resolve("ralph.js")], {
     cwd: path.resolve("."),
     encoding: "utf8",
-    timeout: 20_000,
+    timeout: RALPH_RUN_TIMEOUT_MS,
     env: {
       ...process.env,
       RALPH_CONFIG: configPath,

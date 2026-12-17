@@ -7,6 +7,10 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { main as exportViz } from "../scripts/export-viz-static.js";
 
+// Hang guard for a full Ralph run. The suite starts dozens of these at once,
+// so keep it far above the few seconds a run takes on an idle machine.
+const RALPH_RUN_TIMEOUT_MS = 120_000;
+
 const RALPH_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 test("Unreal Agent completes a Ralph turn with a prompt goal and usage", async (t) => {
@@ -93,7 +97,7 @@ fs.writeFileSync(path.join(flag('-session-directory'), request.session_id + '.se
     cwd: RALPH_ROOT,
     env: { ...process.env, RALPH_CONFIG: configPath, RALPH_RESOURCE_LIMITS: "0" },
     encoding: "utf8",
-    timeout: 20_000,
+    timeout: RALPH_RUN_TIMEOUT_MS,
   });
   assert.equal(run.status, 0, `Ralph failed\nstdout:\n${run.stdout}\nstderr:\n${run.stderr}`);
   const trace = JSON.parse(await fs.readFile(tracePath, "utf8"));

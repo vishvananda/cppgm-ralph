@@ -9,6 +9,10 @@ import { fileURLToPath } from "node:url";
 import "../ralph-viz/test-progress-evidence.js";
 import { evaluateStageProgress } from "../checkpoint-progress.js";
 
+// Hang guard for a full Ralph run. The suite starts dozens of these at once,
+// so keep it far above the few seconds a run takes on an idle machine.
+const RALPH_RUN_TIMEOUT_MS = 120_000;
+
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const source = await fs.readFile(path.join(ROOT, "ralph.js"), "utf8");
 const summary = "===== ALL TESTS PASSED SUCCESSFULLY! (54 / 54) =====\n";
@@ -155,7 +159,7 @@ emit({ type: 'driver.completed', usage: { inputTokens: 1, outputTokens: 1 } });
     ],
   }));
   const result = spawnSync(process.execPath, [path.join(ROOT, "ralph.js")], {
-    cwd: ROOT, encoding: "utf8", timeout: 30000,
+    cwd: ROOT, encoding: "utf8", timeout: RALPH_RUN_TIMEOUT_MS,
     env: { ...process.env, RALPH_CONFIG: configPath, RALPH_RESOURCE_LIMITS: "0" },
   });
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
