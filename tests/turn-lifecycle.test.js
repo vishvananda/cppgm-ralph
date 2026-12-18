@@ -27,9 +27,11 @@ const browser = vm.createContext({
   displayTurnForRecord: (r) => r.turnNumber, eventThreadId: (r) => r.threadId,
   isUsageBaselineRecord: () => false,
 });
-for (const name of ["isActiveCurrentRunTurn", "activeCurrentRunTurnStartMs", "latestTurnStartMs",
+for (const name of ["bestTurnDurationSpan", "activeCurrentTurnDurationSpan", "activeCurrentTurnLimitWaits",
+  "shapeUsageTurnDuration", "isActiveCurrentRunTurn", "activeCurrentRunTurnStartMs", "latestTurnStartMs",
   "buildTurnDurationMap", "buildTurnAttemptWindows", "isTurnAttemptBoundaryRecord", "findTurnAttemptIndex",
-  "isDurationSpanActivity", "isCodexTimingActivity", "isLimitWaitEvent", "subtractLimitWaitOverlap",
+  "isDurationSpanActivity", "isCodexTimingActivity", "isLimitWaitEvent", "isLimitWaitBypassEvent",
+  "subtractLimitWaitOverlap", "clampLimitWaitsAt",
   "activeEventDurationMs", "isTimedWorkStartEvent", "isTimedWorkEndEvent", "isCommandStartEvent", "isCommandEndEvent"]) {
   const tail = app.slice(app.indexOf(`function ${name}(`));
   assert.ok(tail.startsWith(`function ${name}(`), name);
@@ -104,4 +106,77 @@ test("comparison duration counts failed and successful attempts without restart 
     assert.equal(comparison.runs[0].total.durationMs, failedMs + 60000);
     assert.equal(comparison.rows[0].runs[0].durationMs, failedMs + 60000);
   }
+});
+
+test("active live turn clock excludes quota wait sleeps during and after waiting", () => {
+  const H = 3600_000;
+  const run = { state: { active: true, turnsCompleted: 42, activeTurn: { status: "running" } } };
+  const events = [
+    ...startup(),
+    event(H, "codex.session.token_count", { usage: { input_tokens: 100 } }),
+    event(H, "claude.limit_wait", { wait_ms: 12 * H, message: "weekly limit" }),
+  ];
+  const activeStartMs = browser.activeCurrentRunTurnStartMs(run, 43, events);
+  const duringWaitNow = origin + 7 * H;
+  const liveDuringWait = browser.buildTurnDurationMap(events, { nowMs: duringWaitNow });
+  const duringWaitSpan = browser.bestTurnDurationSpan(null, 43, liveDuringWait, {
+    activeCurrentTurn: true,
+    activeStartMs,
+    limitWaits: browser.activeCurrentTurnLimitWaits(events, 43, activeStartMs),
+    nowMs: duringWaitNow,
+  });
+  assert.equal(duringWaitSpan.durationMs, H);
+
+  events.push(
+    event(13 * H, "claude.limit_wait", { wait_ms: 11 * H, message: "weekly limit" }),
+    event(24 * H, "codex.session.token_count", { usage: { input_tokens: 200 } }),
+    event(29 * H, "codex.session.token_count", { usage: { input_tokens: 300 } }),
+  );
+  const afterResumeNow = origin + 29 * H + 600_000;
+  const liveAfterResume = browser.buildTurnDurationMap(events, { nowMs: afterResumeNow });
+  const afterResumeSpan = browser.bestTurnDurationSpan(null, 43, liveAfterResume, {
+    activeCurrentTurn: true,
+    activeStartMs,
+    limitWaits: browser.activeCurrentTurnLimitWaits(events, 43, activeStartMs),
+    nowMs: afterResumeNow,
+  });
+  // 29h10m wall - (12h + 11h) waits = 6h10m active work.
+  assert.equal(afterResumeSpan.durationMs, 6 * H + 600_000);
+});
+
+test("bypassed limit waits are clamped at bypass time across viewer and cost comparison", async (t) => {
+  const H = 3600_000;
+  const events = [
+    ...startup(),
+    event(0, "codex.session.token_count", { usage: { input_tokens: 10 } }),
+    event(H, "codex.session.token_count", { usage: { input_tokens: 100 } }),
+    event(H, "claude.limit_wait", { wait_ms: 12 * H, message: "weekly limit" }),
+    event(3 * H, "ralph.limit_wait_bypassed", { reason: "operator_override" }),
+    event(5 * H, "codex.session.token_count", { usage: { input_tokens: 200 } }),
+    event(5 * H, "turn.completed", { usage: { input_tokens: 200, output_tokens: 20 } }),
+  ];
+  // 5h wall - 2h actual wait before bypass = 3h active work.
+  assert.equal(turnExecutionDurationEntries(events)[0].durationMs, 3 * H);
+  assert.equal(browser.buildTurnDurationMap(events).get(43).durationMs, 3 * H);
+  // Overlapping waits should not be double-subtracted.
+  assert.equal(
+    browser.subtractLimitWaitOverlap(5 * H, origin, origin + 5 * H, [
+      { startMs: origin + H, durationMs: 2 * H },
+      { startMs: origin + 2 * H, durationMs: 2 * H },
+    ]),
+    2 * H,
+  );
+
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "ralph-bypass-comparison-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const codexDir = path.join(directory, "codex");
+  const claudeDir = path.join(directory, "claude");
+  await fs.mkdir(codexDir);
+  await fs.mkdir(claudeDir);
+  const file = path.join(directory, "run-claude-opus-5-5.jsonl");
+  await fs.writeFile(file, events.map(JSON.stringify).join("\n") + "\n");
+  const comparison = JSON.parse(execFileSync(process.execPath, [path.resolve("scripts/compare-pa-costs.js"),
+    "--format", "json", "--through", "pa1", "--codex-dir", codexDir, "--claude-dir", claudeDir, file], { encoding: "utf8" }));
+  assert.equal(comparison.runs[0].total.durationMs, 3 * H);
+  assert.equal(comparison.rows[0].runs[0].durationMs, 3 * H);
 });

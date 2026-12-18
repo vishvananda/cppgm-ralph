@@ -898,9 +898,11 @@ function latestTurnOverview(events, priceModel, shapeUsage = null, run = null) {
     return null;
   }
   const durationMap = buildTurnDurationMap(events);
+  const activeStartMs = activeCurrentRunTurnStartMs(run, turn, events);
   const duration = durationText(bestTurnDurationSpan(shapeUsage, turn, durationMap, {
     activeCurrentTurn: isActiveCurrentRunTurn(run, turn, events),
-    activeStartMs: activeCurrentRunTurnStartMs(run, turn, events),
+    activeStartMs,
+    limitWaits: activeCurrentTurnLimitWaits(events, turn, activeStartMs),
   }));
   const usage = bestTurnUsage(shapeUsage, turn, buildUsageMap(events, priceModel).get(turn));
   const cost = usage ? costEstimateText(usage, priceModel) : "n/a";
@@ -931,17 +933,45 @@ function activeCurrentTurnDurationSpan(best, cached, live, options = {}) {
   if (!Number.isFinite(activeStartMs) || activeStartMs <= 0) {
     return best;
   }
+  const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
   const first = activeStartMs;
   const lastValues = candidates
     .map((entry) => Number(entry.last))
     .filter(Number.isFinite);
-  const last = Math.max(Date.now(), ...lastValues, first);
+  const last = Math.max(nowMs, ...lastValues, first);
+  const elapsedMs = subtractLimitWaitOverlap(last - first, first, last, options.limitWaits);
   return {
     ...(best ?? {}),
     first,
     last,
-    durationMs: Math.max(Number(best?.durationMs) || 0, last - first),
+    durationMs: Math.max(Number(best?.durationMs) || 0, elapsedMs),
   };
+}
+
+function activeCurrentTurnLimitWaits(records, turn, activeStartMs) {
+  if (!Number.isInteger(turn) || turn <= 0) {
+    return [];
+  }
+  const startFloor = Number.isFinite(activeStartMs) ? activeStartMs : -Infinity;
+  const waits = [];
+  for (const record of Array.isArray(records) ? records : []) {
+    if (displayTurnForRecord(record) !== turn) {
+      continue;
+    }
+    const time = Date.parse(record.recordedAt ?? "");
+    if (!Number.isFinite(time) || time < startFloor) {
+      continue;
+    }
+    if (isLimitWaitEvent(record)) {
+      const waitMs = Number(record.event?.wait_ms ?? 0);
+      if (Number.isFinite(waitMs) && waitMs > 0) {
+        waits.push({ startMs: time, durationMs: waitMs });
+      }
+    } else if (isLimitWaitBypassEvent(record)) {
+      clampLimitWaitsAt(waits, time);
+    }
+  }
+  return waits;
 }
 
 function isActiveCurrentRunTurn(run, turn, records = []) {
@@ -4063,6 +4093,8 @@ function buildTurnDurationMap(records, options = {}) {
         waits.push({ startMs: time, durationMs: waitMs });
         limitWaitsByTurnAttempt.set(turnAttemptKey, waits);
       }
+    } else if (isLimitWaitBypassEvent(record)) {
+      clampLimitWaitsAt(limitWaitsByTurnAttempt.get(turnAttemptKey), time);
     }
     if (durationSpanActivity) {
       const attemptThreadKey = `${turnAttemptKey}\0${eventThreadId(record) ?? ""}`;
@@ -4246,7 +4278,7 @@ function subtractLimitWaitOverlap(durationMs, spanStartMs, spanEndMs, waits) {
   if (!Number.isFinite(spanStartMs) || !Number.isFinite(spanEndMs) || spanEndMs <= spanStartMs) {
     return Math.max(0, durationMs);
   }
-  let waitedMs = 0;
+  const intervals = [];
   for (const wait of waits) {
     const waitStartMs = Number(wait?.startMs);
     const waitDurationMs = Number(wait?.durationMs);
@@ -4255,9 +4287,40 @@ function subtractLimitWaitOverlap(durationMs, spanStartMs, spanEndMs, waits) {
     }
     const start = Math.max(spanStartMs, waitStartMs);
     const end = Math.min(spanEndMs, waitStartMs + waitDurationMs);
-    waitedMs += Math.max(0, end - start);
+    if (end > start) {
+      intervals.push([start, end]);
+    }
   }
+  if (!intervals.length) {
+    return Math.max(0, durationMs);
+  }
+  intervals.sort((a, b) => a[0] - b[0]);
+  let waitedMs = 0;
+  let [curStart, curEnd] = intervals[0];
+  for (let i = 1; i < intervals.length; i += 1) {
+    const [start, end] = intervals[i];
+    if (start <= curEnd) {
+      curEnd = Math.max(curEnd, end);
+    } else {
+      waitedMs += curEnd - curStart;
+      curStart = start;
+      curEnd = end;
+    }
+  }
+  waitedMs += curEnd - curStart;
   return Math.max(0, durationMs - waitedMs);
+}
+
+function clampLimitWaitsAt(waits, timeMs) {
+  if (!Array.isArray(waits) || !Number.isFinite(timeMs)) {
+    return;
+  }
+  for (const wait of waits) {
+    if (wait && Number.isFinite(wait.startMs) && Number.isFinite(wait.durationMs) &&
+        wait.startMs <= timeMs && wait.startMs + wait.durationMs > timeMs) {
+      wait.durationMs = Math.max(0, timeMs - wait.startMs);
+    }
+  }
 }
 
 function buildTurnAttemptWindows(records) {
@@ -4328,6 +4391,10 @@ function isDurationSpanActivity(record) {
 
 function isLimitWaitEvent(record) {
   return record?.eventType === "claude.limit_wait" || record?.eventType === "ralph.limit_wait";
+}
+
+function isLimitWaitBypassEvent(record) {
+  return record?.eventType === "ralph.limit_wait_bypassed";
 }
 
 function durationText(span) {
@@ -7374,9 +7441,11 @@ function renderTimeline(records) {
     const progress = progressMap.get(turn);
     const testStatus = testMap.get(turn);
     const subagents = buildSubagentStats(items, subagentEstimateModel);
+    const activeTurnStartMs = activeCurrentRunTurnStartMs(selectedRunMeta(), turn, items);
     const duration = durationText(bestTurnDurationSpan(state.shapeUsage, turn, durationMap, {
       activeCurrentTurn: isActiveCurrentRunTurn(selectedRunMeta(), turn, state.events),
-      activeStartMs: activeCurrentRunTurnStartMs(selectedRunMeta(), turn, items),
+      activeStartMs: activeTurnStartMs,
+      limitWaits: activeCurrentTurnLimitWaits(items, turn, activeTurnStartMs),
     }));
     const infoText = items.length ? turnSummaryText(items) : "pre-turn check";
     const displayEntries = buildDisplayEntries(items, { subagentEstimateModel });

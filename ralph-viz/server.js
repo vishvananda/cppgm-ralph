@@ -2898,6 +2898,8 @@ function ralphEventTurnDurationFallbacks(events, options = {}) {
         waits.push({ startMs: time, durationMs: waitMs });
         limitWaitsByAttempt.set(attemptKey, waits);
       }
+    } else if (isLimitWaitBypassEvent(event)) {
+      clampLimitWaitsAt(limitWaitsByAttempt.get(attemptKey), time);
     }
     if (!isTurnTimingActivityEvent(event)) {
       continue;
@@ -2967,7 +2969,9 @@ function limitWaitsByRawTurnAttempt(events) {
   const attempts = buildRawTurnAttemptWindows(events);
   const waitsByAttempt = new Map();
   for (const event of events) {
-    if (!isLimitWaitEvent(event)) {
+    const isWait = isLimitWaitEvent(event);
+    const isBypass = isLimitWaitBypassEvent(event);
+    if (!isWait && !isBypass) {
       continue;
     }
     const turn = event.turnNumber;
@@ -2975,12 +2979,19 @@ function limitWaitsByRawTurnAttempt(events) {
       continue;
     }
     const time = Date.parse(event.recordedAt ?? "");
-    const waitMs = Number(event.event?.wait_ms ?? 0);
-    if (!Number.isFinite(time) || !Number.isFinite(waitMs) || waitMs <= 0) {
+    if (!Number.isFinite(time)) {
       continue;
     }
     const attempt = rawTurnAttemptForTime(attempts, turn, time);
     const attemptKey = attempt?.key ?? String(turn);
+    if (isBypass) {
+      clampLimitWaitsAt(waitsByAttempt.get(attemptKey), time);
+      continue;
+    }
+    const waitMs = Number(event.event?.wait_ms ?? 0);
+    if (!Number.isFinite(waitMs) || waitMs <= 0) {
+      continue;
+    }
     const waits = waitsByAttempt.get(attemptKey) ?? [];
     waits.push({ startMs: time, durationMs: waitMs });
     waitsByAttempt.set(attemptKey, waits);
@@ -2995,7 +3006,7 @@ function subtractLimitWaitOverlap(durationMs, spanStartMs, spanEndMs, waits) {
   if (!Number.isFinite(spanStartMs) || !Number.isFinite(spanEndMs) || spanEndMs <= spanStartMs) {
     return Math.max(0, durationMs);
   }
-  let waitedMs = 0;
+  const intervals = [];
   for (const wait of waits) {
     const waitStartMs = Number(wait?.startMs);
     const waitDurationMs = Number(wait?.durationMs);
@@ -3004,13 +3015,48 @@ function subtractLimitWaitOverlap(durationMs, spanStartMs, spanEndMs, waits) {
     }
     const start = Math.max(spanStartMs, waitStartMs);
     const end = Math.min(spanEndMs, waitStartMs + waitDurationMs);
-    waitedMs += Math.max(0, end - start);
+    if (end > start) {
+      intervals.push([start, end]);
+    }
   }
+  if (!intervals.length) {
+    return Math.max(0, durationMs);
+  }
+  intervals.sort((a, b) => a[0] - b[0]);
+  let waitedMs = 0;
+  let [curStart, curEnd] = intervals[0];
+  for (let i = 1; i < intervals.length; i += 1) {
+    const [start, end] = intervals[i];
+    if (start <= curEnd) {
+      curEnd = Math.max(curEnd, end);
+    } else {
+      waitedMs += curEnd - curStart;
+      curStart = start;
+      curEnd = end;
+    }
+  }
+  waitedMs += curEnd - curStart;
   return Math.max(0, durationMs - waitedMs);
+}
+
+function clampLimitWaitsAt(waits, timeMs) {
+  if (!Array.isArray(waits) || !Number.isFinite(timeMs)) {
+    return;
+  }
+  for (const wait of waits) {
+    if (wait && Number.isFinite(wait.startMs) && Number.isFinite(wait.durationMs) &&
+        wait.startMs <= timeMs && wait.startMs + wait.durationMs > timeMs) {
+      wait.durationMs = Math.max(0, timeMs - wait.startMs);
+    }
+  }
 }
 
 function isLimitWaitEvent(event) {
   return event?.eventType === "claude.limit_wait" || event?.eventType === "ralph.limit_wait";
+}
+
+function isLimitWaitBypassEvent(event) {
+  return event?.eventType === "ralph.limit_wait_bypassed";
 }
 
 function isCommandStartEvent(event) {
@@ -6393,10 +6439,13 @@ function keepSessionBoundaryEvents(group, keep) {
 
 function isAlwaysKeptSessionEvent(event) {
   return [
+    "claude.limit_wait",
     "codex.command.completed",
     "codex.task_complete",
     "ralph.agent-progress",
     "ralph.goal",
+    "ralph.limit_wait",
+    "ralph.limit_wait_bypassed",
     "ralph.phase-status",
     "ralph.prompt",
     "ralph.test-status",

@@ -201,6 +201,7 @@ function comparisonEventRelevant(record) {
     type === "ralph.turn-restart" ||
     type === "ralph.turn-failed" || type === "error" ||
     type === "ralph.limit_wait" ||
+    type === "ralph.limit_wait_bypassed" ||
     type === "claude.limit_wait" ||
     type === "thread.started" ||
     type === "codex.session.token_count" ||
@@ -903,6 +904,17 @@ function readRunEventUsageIntoTurns(events, byTurn) {
       }
       continue;
     }
+    if (record.eventType === "ralph.limit_wait_bypassed") {
+      const slot = slotFor(record);
+      if (slot) {
+        for (const wait of slot.limitWaits) {
+          if (wait.startMs <= time && wait.startMs + wait.durationMs > time) {
+            wait.durationMs = Math.max(0, time - wait.startMs);
+          }
+        }
+      }
+      continue;
+    }
     if (
       !type.startsWith("item.") &&
       !type.startsWith("turn.") &&
@@ -1295,7 +1307,8 @@ function applyRunGoalStatuses(events, byTurn) {
 function limitWaitOverlapMs(slot) {
   // Subtract only the portion of each quota wait that falls inside the
   // attempt's measured activity span, so a wait aborted by a kill (which the
-  // span never covers) is not over-subtracted.
+  // span never covers) is not over-subtracted. Merge overlapping intervals so
+  // overlapping sleeps are never double-subtracted.
   if (!Array.isArray(slot.limitWaits) || !slot.limitWaits.length) {
     return 0;
   }
@@ -1304,12 +1317,31 @@ function limitWaitOverlapMs(slot) {
   if (spanStart == null || spanEnd == null) {
     return 0;
   }
-  let waited = 0;
+  const intervals = [];
   for (const wait of slot.limitWaits) {
     const start = Math.max(wait.startMs, spanStart);
     const end = Math.min(wait.startMs + wait.durationMs, spanEnd);
-    waited += Math.max(0, end - start);
+    if (end > start) {
+      intervals.push([start, end]);
+    }
   }
+  if (!intervals.length) {
+    return 0;
+  }
+  intervals.sort((a, b) => a[0] - b[0]);
+  let waited = 0;
+  let [curStart, curEnd] = intervals[0];
+  for (let i = 1; i < intervals.length; i += 1) {
+    const [start, end] = intervals[i];
+    if (start <= curEnd) {
+      curEnd = Math.max(curEnd, end);
+    } else {
+      waited += curEnd - curStart;
+      curStart = start;
+      curEnd = end;
+    }
+  }
+  waited += curEnd - curStart;
   return waited;
 }
 
