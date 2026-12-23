@@ -5,11 +5,10 @@ Independently close RustGM `{{testStage}}`.
 Read the handout, spec, stage notes and implementation. Trace the supported
 capabilities through their semantic owners and consumers. Review interacting
 features, retained data, repeated work and deterministic outputs. Fix known
-defects in scope and refresh only evidence affected by those fixes. On PA37
-inspect the stage-1 ladder, byte comparison and negative controls from the
-full acceptance run. At PA38–45 verify the current ordinary suite and
-affected interactions. Ralph will run deferred checks and the full ladder
-after this audit. At PA45 review the complete self-hosting contract.
+defects in scope and refresh only evidence affected by those fixes. From PA38
+onward verify the ordinary suite and affected interactions. Ralph runs
+deferred checks after this audit. If the pinned stage grades self-hosting,
+review its ladder, byte comparison and negative controls.
 Verify the evidence for any reference correction against the pinned export.
 
 {{modelValidation}}

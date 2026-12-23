@@ -12,8 +12,9 @@ Follow the specification's evidence requirements for any reference correction.
 
 Use the configured checks below for handoff. Before running the bootstrap
 stages, follow the pinned backend and Rust source setup in the course README.
-At PA37 use `make inception PA37_ARTIFACT=lowir` and investigate stage 1
-and stage 2 receipts under `obj/`. From PA38 onward run the configured prior
+Follow the pinned export's self-hosting requirements. Check both compiler
+generations and their receipts under `obj/` when this stage grades them.
+From PA38 onward run the configured prior
 text checks and current ordinary suite. Exercise changed earlier capabilities
 directly. Ralph runs the full prior ladder after the audit. For a release
 repair use the newly pinned cases and preserve later work.

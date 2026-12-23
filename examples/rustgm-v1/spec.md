@@ -1,6 +1,6 @@
 # RustGM V1 implementation specification
 
-Build the RustGM student compiler from PA1 through PA45 for
+Build the RustGM student compiler from PA1 through the final assignment in `export.json` for
 x86_64-unknown-linux-gnu. The released assignment handouts, fixtures, and
 expected outputs define the acceptance boundary. Use the included Rust 1.98.0
 Reference for language interpretation and `shared/lowir.md` for the backend
@@ -88,19 +88,19 @@ as the compiler grows.
   deterministic output, and the course's canonical checks throughout.
 - Preserve interfaces across separately built crates. Validate the pinned
   library and backend inputs before relying on their results. Follow the
-  handouts for PA32–PA36 library and edition acceptance. PA37 requires the
-  shipped self-hosting driver, its PA1–PA24 stage-1 ladder, byte-identical
-  native objects and linked executables between stages, and the shipped
-  negative controls. Use `make inception PA37_ARTIFACT=lowir` for the text
-  backend. Both graded self-hosting builds use CPPGM `-O3`.
-- Follow the PA38–45 handouts for host tools, procedural macros, unwinding,
-  editions, target features, async and frontend acceptance. Keep all required
-  target code generation checks. Record CPU-dependent execution coverage.
-  Verify the PA43 hosted async tests as well as the text suite.
-- PA45 requires the complete stage 1 ladder, strict byte comparison and
-  negative controls. Run `make all` followed by
-  `make -C pa45 test-self-hosting PA45_ARTIFACT=lowir` for that gate.
-  Ordinary PA45 tests alone cannot establish final acceptance.
+  handouts for original libraries, scripts, upstream consumers, macros,
+  unwinding, editions, target features and async. Record CPU-dependent
+  execution coverage. Verify PA43's hosted async tests and text suite.
+- Follow the order in the pinned export. In the reordered course PA35 builds
+  std, PA36 compiles scripts, PA37 checks upstream consumers and PA38 builds
+  macro hosts. PA45 is Cargo. PA46 runs frontend acceptance and self-hosting.
+  The optional short bootstrap cannot establish final acceptance.
+- Check each required self-hosting gate in `verification.stages` using
+  `python3 scripts/verify_assignment.py paN --mode full --artifact lowir`.
+  Use CPPGM `-O3` for both generations. Verify the declared stage 1 ladder,
+  byte-identical native objects and linked executables and both negative
+  controls. Older exports grade the short ladder in PA37 and the complete
+  ladder in PA45. Include the Cargo grade when the export declares it.
 - Maintain a compact `notes/paN.md` with the stage base and last reviewed
   commits, capability groups and owners, decisions, remaining work, and
   reproducible validation evidence. Keep build outputs and large diagnostics

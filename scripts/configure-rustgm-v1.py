@@ -23,14 +23,18 @@ PROFILES = {
 
 def config_for(name, work, release, assignments_revision, scaffold_revision, audit_base=None):
     provider, model = PROFILES[name]
+    through = f"pa{len(release['cases'])}"
+    layout = "rustgm"
+    if through == "pa46":
+        layout = "rustgm-capstone" if validate_course(release) == "pa46" else "rustgm-cargo"
     check = f"python3 {shlex.quote(str(ROOT / 'scripts/rustgm-check.py'))}"
     full = f"{check} through {{{{testStage}}}}"
     progress = f"{check} progress {{{{testStage}}}}"
     return {
         "name": name, "provider": provider, "model": model, "reasoningEffort": "xhigh",
         "baseDir": str(work), "workdir": str(work / name), "useExistingWorkdir": True,
-        "stateBaseDir": str(work / ".ralph"), "assignmentLayout": "rustgm",
-        "initialStage": "pa1", "stopAfterStage": "pa45", "maxTurns": 500,
+        "stateBaseDir": str(work / ".ralph"), "assignmentLayout": layout,
+        "initialStage": "pa1", "stopAfterStage": through, "maxTurns": 500,
         "testCommand": full,
         "checks": {
             "tests": {"command": full, "kind": "test", "primary": True, "required": True},
@@ -74,7 +78,7 @@ def config_for(name, work, release, assignments_revision, scaffold_revision, aud
             "sourceRevision": release["source_commit"],
             "assignmentsRepository": "https://github.com/vishvananda/rustgm-assignments",
             "assignmentsRevision": assignments_revision, "scaffoldRevision": scaffold_revision,
-            "backendLockSha256": release["backend_lock_sha256"], "requiredThrough": "pa45",
+            "backendLockSha256": release["backend_lock_sha256"], "requiredThrough": through,
             "auditAssignmentsRevision": assignments_revision, "auditBaseTree": audit_base or scaffold_revision,
         },
     }
@@ -82,6 +86,36 @@ def config_for(name, work, release, assignments_revision, scaffold_revision, aud
 
 def git(checkout, *args):
     return subprocess.check_output(["git", "-C", checkout, *args], text=True).strip()
+
+
+def validate_course(release):
+    cases = release["cases"]
+    count = len(cases)
+    if (count not in (45, 46) or set(cases) != {f"pa{n}" for n in range(1, count + 1)}
+            or release.get("handouts_only")):
+        raise ValueError("expected a complete graded RustGM export")
+    plan = release.get("verification", {})
+    stages = plan.get("stages", {})
+    if (plan.get("schema") != 1 or plan.get("driver") != "scripts/verify_assignment.py"
+            or set(stages) != set(cases)):
+        raise ValueError("export does not contain complete RustGM verification metadata")
+    owners = {name: spec["gates"]["self-hosting"]["ladder"]
+              for name, spec in stages.items() if "self-hosting" in spec["full"]}
+    legacy = {"pa37": "pa1-pa24", "pa45": "complete"}
+    if owners == legacy:
+        capstone = "pa45"
+    elif count == 46 and owners == {"pa46": "complete"}:
+        capstone = "pa46"
+    else:
+        raise ValueError("invalid RustGM self-hosting assignments")
+    labels = stages[capstone]["gates"]["self-hosting"]["ladder_checks"]
+    if len(labels) != len(set(labels)) or len(labels) != sum(len(s["ordinary"]) for s in stages.values()):
+        raise ValueError("incomplete RustGM stage 1 ladder")
+    if count == 46:
+        cargo = "pa45" if capstone == "pa46" else "pa46"
+        if stages[cargo]["full"] != ["cargo"] or f"cargo:{cargo}" not in labels:
+            raise ValueError("missing Cargo grade or stage 1 Cargo coverage")
+    return capstone
 
 
 def validate_release(checkout, assignments, scaffold):
@@ -93,18 +127,17 @@ def validate_release(checkout, assignments, scaffold):
     git(checkout, "merge-base", "--is-ancestor", scaffold, "HEAD")
     if set(git(checkout, "diff", "--name-only", assignments, scaffold).splitlines()) != {"AGENTS.md", "spec.md"}:
         raise ValueError("unexpected changes in scaffold")
-    for name in ("AGENTS.md", "spec.md"):
-        if git(checkout, "rev-parse", f"{scaffold}:{name}") != git(checkout, "hash-object", str(TEMPLATES / name)):
-            raise ValueError(f"scaffold needs the current {name}")
     release = json.loads(git(checkout, "show", f"{assignments}:export.json"))
-    if set(release["cases"]) != {f"pa{n}" for n in range(1, 46)} or release.get("handouts_only"):
-        raise ValueError("expected a complete graded PA1–45 export")
-    plan = release.get("verification", {})
-    if (plan.get("schema") != 1 or plan.get("driver") != "scripts/verify_assignment.py"
-            or not (checkout / "scripts/verify_assignment.py").is_file()
-            or set(plan.get("stages", {})) != set(release["cases"])
-            or any("self-hosting" not in plan["stages"][stage]["full"] for stage in ("pa37", "pa45"))):
-        raise ValueError("export does not contain complete RustGM verification metadata")
+    validate_course(release)
+    for name in ("AGENTS.md", "spec.md"):
+        approved = {git(checkout, "hash-object", str(TEMPLATES / name))}
+        if name == "spec.md" and len(release["cases"]) == 45:
+            # The original PA1–45 scaffold predates the export-driven instructions.
+            approved.add("78f2f4c5bb4c0eba1d36772405f75a1827b32a8b")
+        if git(checkout, "rev-parse", f"{scaffold}:{name}") not in approved:
+            raise ValueError(f"scaffold needs the current {name}")
+    if not (checkout / "scripts/verify_assignment.py").is_file():
+        raise ValueError("missing RustGM verification driver")
     if json.loads((checkout / "export.json").read_text()) != release:
         raise ValueError("checkout export.json does not match the pinned revision")
     if hashlib.sha256((checkout / "backend.lock.json").read_bytes()).hexdigest() != release["backend_lock_sha256"]:
@@ -115,7 +148,7 @@ def validate_release(checkout, assignments, scaffold):
     return release, git(checkout, "rev-parse", f"{scaffold}^{{tree}}")
 
 
-def upgrade_state(state):
+def upgrade_state(state, *, count=45, reordered=False):
     """Requalify the last completed milestone before resuming the normal sequence."""
     if state.get("activeTurn") or state.get("pendingVerification") or state.get("activeSubset"):
         raise ValueError("finish the interrupted turn or repair before upgrading")
@@ -128,8 +161,14 @@ def upgrade_state(state):
         previous = int(status["passingThrough"].removeprefix("pa"))
     else:
         raise ValueError("cannot establish the previous milestone")
-    if not 0 <= previous <= 45:
+    if not 0 <= previous <= count:
         raise ValueError("previous milestone outside the new course")
+    if reordered:
+        # Recheck from the last common boundary of a partially completed
+        # block. Re-enter Cargo before attempting final acceptance.
+        if 35 <= previous < 38:
+            previous = 34
+        previous = min(previous, 45)
     return {
         **state, "activeStage": f"pa{max(1, previous)}", "activePhase": "format" if previous else "implement",
         "phaseAttempted": False, "pendingCheckpoint": None, "checkpointReview": None,
@@ -150,12 +189,14 @@ def upgrade(work, name, assignments, scaffold, apply):
     folder = Path(current["stateBaseDir"]) / run
     state_path = folder / "state.json"
     original = state_path.read_bytes()
-    state = upgrade_state(json.loads(original))
     if (folder / "limit-wait.json").exists() or git(checkout, "status", "--porcelain"):
         raise ValueError("upgrade requires a stopped run with a clean checkout and no pending provider wait")
     release, base = validate_release(checkout, assignments, scaffold)
+    state = upgrade_state(json.loads(original), count=len(release["cases"]),
+                          reordered=(validate_course(release) == "pa46"
+                                     and current.get("assignmentLayout") != "rustgm-capstone"))
     updated = config_for(name, work, release, assignments, scaffold, base)
-    for key in ("phases", "testCommand", "stopAfterStage", "checks"):
+    for key in ("phases", "testCommand", "stopAfterStage", "checks", "assignmentLayout"):
         current[key] = updated[key]
     current["sourceRelease"].update(updated["sourceRelease"])
     files = {config_path: json.dumps(current, indent=2) + "\n"}

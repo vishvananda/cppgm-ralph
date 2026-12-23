@@ -310,3 +310,33 @@ test("mixed V9 comparisons preserve each run's cost across every display", () =>
   assert.match(rows.at(-1).label, /PA38.*C frontend/);
   assert.equal(rows.find(row => row.canonicalStages.includes(39)).runs[1].sources[0].pa, "pa35");
 });
+
+test("RustGM preserves the two older orders alongside the new capstone", () => {
+  const courses = ["rustgm", "rustgm-cargo", "rustgm-capstone"];
+  const comparison = {
+    runs: courses.map(layout => ({ layout })),
+    rows: Array.from({ length: 46 }, (_, i) => ({
+      pa: "pa" + (i + 1), runs: courses.map(() => ({ status: "complete", cost: 1 })),
+    })),
+  };
+  const rows = layout.comparisonRows(comparison, "rustgm");
+  assert.equal(rows.length, 49);
+  assert.equal(rows[34].label, "RustGM PA35 · Std and platform bootstrap");
+  assert.equal(rows[34].runs[0].sources[0].pa, "pa36");
+  assert.equal(rows[35].runs[0].status, "not required");
+  assert.equal(rows[36].runs[1].sources[0].pa, "pa35");
+  assert.equal(rows[44].runs[1].sources[0].pa, "pa46");
+  assert.equal(rows[44].runs[0].status, "not required");
+  assert.equal(rows[45].label, "RustGM PA46 · Frontend acceptance and self-hosting");
+  assert.equal(rows[45].runs[1].status, "not required");
+  assert.equal(rows[46].runs[0].sources[0].title, "Reproducible self-hosting");
+  assert.equal(layout.preferredLayout(comparison.runs), "rustgm");
+  assert.equal(layout.comparisonThrough("rustgm-capstone"), 92);
+  for (const [i, id] of courses.entries()) {
+    const count = i === 0 ? 45 : 46;
+    assert.equal(rows.reduce((sum, row) => sum + row.runs[i].cost, 0), count);
+    for (let n = 1; n <= count; n++) {
+      assert.equal(layout.nativePaNumber(id, layout.canonicalPaNumber(id, n)), n);
+    }
+  }
+});

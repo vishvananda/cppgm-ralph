@@ -517,7 +517,7 @@ async function main() {
     const activeSafetyStopRecovery = safetyStopRecovery && safetyStopRecovery.phaseName === phase.name
       ? safetyStopRecovery
       : null;
-    const retryStorage = CONFIG.assignmentLayout === "rustgm" &&
+    const retryStorage = isRustGMRun() &&
       (state.activeTurn?.storageBlocked || state.lastExitCode === 75);
     const interruptedChecks = !retryStorage && activeSafetyStopRecovery?.checks
       ? await reuseInterruptedFailure(activeSafetyStopRecovery.checks, state, phase)
@@ -991,7 +991,7 @@ async function main() {
     }
     const hadExistingThread = Boolean(activeThreadId);
     const recovery = resumedTurnContext ? resumedTurnContext.storageBlocked : storageBlocked;
-    const storage = CONFIG.assignmentLayout === "rustgm" ? await rustGMStorageInstructions(recovery) : "";
+    const storage = isRustGMRun() ? await rustGMStorageInstructions(recovery) : "";
     const basePrompt = recovery
       ? storageRecoveryTask(recovery, phaseStatus)
       : cleanupOnlyTurn
@@ -3579,6 +3579,10 @@ async function autoCommitPassingChanges({ phase, phaseStatus, gitStatus }) {
   return getGitStatus(CONFIG.workdir);
 }
 
+function isRustGMRun() {
+  return ["rustgm", "rustgm-cargo", "rustgm-capstone"].includes(CONFIG.assignmentLayout);
+}
+
 async function rustGMStorageStatus() {
   const adapter = shellEscape(path.join(RALPH_DIR, "scripts/rustgm-check.py"));
   const probe = await runCommand(`python3 -B ${adapter} storage`, CONFIG.workdir, { limitResources: true });
@@ -3697,7 +3701,7 @@ async function runPhaseChecks(state, phase, reuse = null) {
     const outputPath = await writeCheckLog(check.name, run.output);
     // Only the adapter's dedicated exit code AND diagnostic denote a refusal.
     // Earlier successful checks cannot supply a grade for this incomplete run.
-    const storageBlocked = CONFIG.assignmentLayout === "rustgm" && run.exitCode === 75 &&
+    const storageBlocked = isRustGMRun() && run.exitCode === 75 &&
       run.output.match(/^RustGM storage blocked pa\d+\/[\w-]+: [\d.]+ GiB free, [\d.]+ GiB required$/m)?.[0];
     if (storageBlocked) {
       const blocked = {
@@ -3783,7 +3787,7 @@ async function cleanWorktreeHead() {
 async function reuseInterruptedFailure({ head, record }, state, phase) {
   const expected = buildPhaseCheckExpectation(state, phase);
   if (!isCompatiblePhaseStatusRecord(record, expected) || await cleanWorktreeHead() !== head) return null;
-  if (CONFIG.assignmentLayout === "rustgm") {
+  if (isRustGMRun()) {
     const space = await rustGMStorageStatus();
     if (space && space.freeGiB < space.reserveGiB) return null;
   }

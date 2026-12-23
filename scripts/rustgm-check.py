@@ -21,7 +21,7 @@ RALPH_ROOT = Path(__file__).resolve().parents[1]
 AUDIT_VENV = RALPH_ROOT / ".ralph/rustgm-audit-venv"
 AUDIT_PYTHON = AUDIT_VENV / "bin/python"
 SIZE_AUDIT = RALPH_ROOT / "examples/v5rust/rust_audit.py"
-GUARDED_GATES = {"host-tools", "hosted", "targets", "source-transport", "native"}
+GUARDED_GATES = {"cargo", "host-tools", "hosted", "targets", "source-transport", "native"}
 STORAGE_REFUSAL = re.compile(r"^storage: Only ([\d.]+) GiB free; ([\d.]+) GiB required\.", re.MULTILINE)
 
 
@@ -45,13 +45,21 @@ def storage_status():
     return {"freeGiB": shutil.disk_usage(scripts.parent).free / 1024**3, "reserveGiB": reserve}
 
 
+def verification_scope(contract, mode):
+    # Historical PA37 has no ordinary tests. Final acceptance combines
+    # ordinary cases and a complete self-host on both course orders.
+    if mode == "progress" and contract["ordinary"] and "self-hosting" in contract["full"]:
+        return "ordinary"
+    return "full"
+
+
 def preflight_storage(plan, stages, mode, quick):
     # Skip unguarded checks, including the PA38+ prior text pass. Check a full
     # ladder before spending time rebuilding earlier stages for a blocked gate.
     if not plan or quick:
         return
     for stage in stages:
-        scope = "ordinary" if mode == "progress" and stage == "pa45" else "full"
+        scope = verification_scope(plan["stages"][stage], mode)
         for gate in plan["stages"][stage][scope]:
             if gate not in GUARDED_GATES:
                 continue
@@ -138,11 +146,17 @@ def count_stage(stage, expected, env):
     return passed, total
 
 
-CASE_GATES = {"text", "host-tools", "consumers"}
+CASE_GATES = {"cargo", "text", "host-tools", "consumers"}
 
 
-def self_host_evidence(stage, summary, seed):
-    final = stage == "pa45"
+def self_host_evidence(stage, details, summary, seed):
+    profile = details["ladder"]
+    final = profile == "complete"
+    labels = details["ladder_checks"]
+    if (profile not in ("pa1-pa24", "complete") or not labels or len(set(labels)) != len(labels)
+            or (not final and set(labels) != {f"text:pa{i}" for i in range(1, 25)})
+            or ("scope" in summary and summary["scope"] != profile)):
+        raise ValueError(f"{stage}: inconsistent self-hosting profile")
     ladder = summary["full_ladder" if final else "ladder"]
     controls = summary["negative_controls"]
     comparison = summary["comparison"]
@@ -150,7 +164,7 @@ def self_host_evidence(stage, summary, seed):
             or summary["stage0_sha256"] != seed or summary["artifact"] != "lowir"
             or summary["optimization"] != 3 or comparison["bringup_records"] != 0
             or not comparison["outputs"]["object"]["sha256"] or not comparison["linked_compiler"]["sha256"]
-            or ladder["passed"] is not True or (ladder["total"] <= 0 if final else ladder["through"] != 24)
+            or ladder["passed"] is not True or (ladder["total" if final else "through"] != len(labels))
             or controls["perturbed_stage2_rejected"] is not True
             or controls["bringup_record_rejected"] is not True):
         raise ValueError(f"{stage}: incomplete self-hosting evidence")
@@ -172,13 +186,13 @@ def check_gate(stage, name, details, row, seed):
     if passed and (row["status"] != 0 or failures or row.get("error")):
         raise ValueError(f"{stage}/{name}: contradictory verification result")
     if name == "self-hosting" and passed:
-        self_host_evidence(stage, row["stages"], seed)
+        self_host_evidence(stage, details, row["stages"], seed)
     for part in row.get("coverage", []):
         print(f"{stage}/{name} executed {len(part.get('executed', []))}, "
               f"compile only {len(part.get('compile_only', []))}, rejected {len(part.get('rejected', []))}")
     if not passed:
         for failure in failures:
-            # PA37/45 group stage 1 failures by ladder check. The entire
+            # Group stage 1 failures by ladder check. The entire
             # self-hosting gate still contributes just one result to the grade.
             if name == "self-hosting" and "check" in failure:
                 cases = ", ".join(failure.get("cases") or [])
@@ -264,7 +278,7 @@ def test(stage, mode):
         stages = [name for name in stages if "text" in plan["stages"][name]["full"]]
     preflight_storage(plan, stages, mode, quick)
     env = os.environ.copy()
-    for key in ("RUSTGM_TEST_APP", "RUSTGM_STAGE0", "PA37_WORK", "PA45_WORK", "MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS"):
+    for key in ("RUSTGM_TEST_APP", "RUSTGM_STAGE0", "PA37_WORK", "PA45_WORK", "PA46_WORK", "MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS"):
         env.pop(key, None)
     if stages and print_output(["make", "--no-print-directory", "all"], env) != 0:
         print(f"{stage}/build: ERROR: the student compiler failed to build")
@@ -279,7 +293,7 @@ def test(stage, mode):
     for name in stages:
         print(f"===== {name} =====", flush=True)
         if plan:
-            scope = "progress" if quick else "ordinary" if mode == "progress" and name == "pa45" else "full"
+            scope = "progress" if quick else verification_scope(plan["stages"][name], mode)
             done, size = verify_stage(name, export, scope, env, seed)
         else:
             print(f"{name}/course: running {stage_size(name, counts[name])} tests", flush=True)

@@ -54,7 +54,7 @@ Options:
   --out <dir>           Output directory (default: ./ralph-viz-static)
   --run <spec>          Run to export; repeatable. Defaults to all published runs
   --runs <a,b,c>        Comma-separated run specs
-  --through <paN|N>     Last canonical PA (pa88 for RustGM, pa43 for V9, otherwise pa39)
+  --through <paN|N>     Last canonical PA (pa92 for RustGM with the final capstone, pa43 for V9, otherwise pa39)
   --ralph-dir <dir>     Ralph state dir (default: ~/work/.ralph)
   --codex-dir <dir>     Codex sessions dir (default: ~/.codex/sessions)
   --claude-dir <dir>    Claude projects dir (default: ~/.claude/projects)
@@ -1252,7 +1252,7 @@ export async function main(argv = process.argv.slice(2)) {
     const layouts = await Promise.all(entries.map(entry => entry.kind === "live"
       ? inferAssignmentLayout(entry.run, options) : entry.meta.assignmentLayout));
     const additional = layouts.map(layout => ASSIGNMENT_LAYOUT.normalizeLayoutId(layout))
-      .filter(layout => layout === "v9" || layout === "rustgm")
+      .filter(layout => layout === "v9" || ASSIGNMENT_LAYOUT.isRustgm(layout))
       .map(ASSIGNMENT_LAYOUT.comparisonThrough);
     options.through = `pa${Math.max(39, ...additional)}`;
   }

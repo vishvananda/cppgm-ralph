@@ -123,8 +123,8 @@ function parseArgs(argv) {
     model: run.model ?? inferModelFromSpec(run.spec),
     layout: inferAssignmentLayoutFromSpec(run.spec, options.workDir),
   }));
-  if (!argv.includes("--through") && options.runs.some(run => run.layout === "rustgm")) {
-    options.throughNumber = ASSIGNMENT_LAYOUT.comparisonThrough("rustgm");
+  if (!argv.includes("--through") && options.runs.some(run => ASSIGNMENT_LAYOUT.isRustgm(run.layout))) {
+    options.throughNumber = Math.max(...options.runs.map(run => ASSIGNMENT_LAYOUT.comparisonThrough(run.layout)));
   }
   options.nativeThroughNumber = options.throughNumber >= 14
     ? Math.max(options.throughNumber, 30)
@@ -459,7 +459,7 @@ function buildTurnMeta(events, layout) {
 
   let upgradeTarget = null;
   let repairTarget = null;
-  const rustgm = ASSIGNMENT_LAYOUT.normalizeLayoutId(layout) === "rustgm";
+  const rustgm = ASSIGNMENT_LAYOUT.isRustgm(layout);
   for (const event of events) {
     if (event.eventType === "ralph.phase-status") {
       const status = event.event?.phaseStatus ?? {};
@@ -1630,7 +1630,7 @@ function buildComparison(options, summaries) {
   ).slice(0, options.throughNumber);
   for (const [runIndex, run] of comparison.runs.entries()) {
     run.total = totalSummary(
-      (run.layout.id === "rustgm" ? rows : displayRows)
+      (ASSIGNMENT_LAYOUT.isRustgm(run.layout) ? rows : displayRows)
         .map((row) => row.runs[runIndex]).filter(Boolean),
     );
   }

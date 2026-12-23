@@ -38,7 +38,7 @@ function rolloutFixture(t) {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "ralph-rustgm-rollout-"));
   t.after(() => fs.rmSync(work, { recursive: true, force: true }));
   const config = JSON.parse(python(`print(json.dumps(config_for("v1sol", pathlib.Path(sys.argv[2]),
-    {"source_commit": "src", "backend_lock_sha256": "pin"}, "export", "scaffold")))`, work));
+    {"source_commit": "src", "backend_lock_sha256": "pin", "cases": {f"pa{n}": 1 for n in range(1,46)}}, "export", "scaffold")))`, work));
   assert.equal(config.stopAfterStage, "pa45");
   assert.equal(config.sourceRelease.requiredThrough, "pa45");
   assert.match(config.checks.fileAudit.command, /audit scaffold --rustfmt$/);
@@ -228,4 +228,35 @@ test("A blocked optional progress gate preserves the original pending repair and
   assert.deepEqual(state().pendingCheckpoint, checkpoint);
   assert.equal(state().phaseAttempted, false);
   assert.equal(fs.existsSync(file("turns")), false);
+});
+
+test("RustGM release selection preserves old grades and validates the reordered course", () => {
+  const result = python(`
+def release(reordered, cargo):
+    count = 46 if cargo else 45
+    cases = {f"pa{n}": 1 for n in range(1,count+1)}
+    stages = {n: dict(ordinary=["text"],full=["text"]) for n in cases}
+    if not reordered:
+        stages["pa37"]=dict(ordinary=[],full=["self-hosting"],gates={"self-hosting": dict(ladder="pa1-pa24")})
+    if cargo:
+        stages[cargo]=dict(full=["cargo"],ordinary=["cargo"])
+    cap="pa46" if reordered else "pa45"
+    labels=[f"{k}:{n}" for n,s in stages.items() for k in s["ordinary"]]
+    stages[cap].update(full=["text","self-hosting"],gates={"self-hosting":dict(ladder="complete",ladder_checks=labels)})
+    return dict(source_commit="src",backend_lock_sha256="pin",cases=cases,
+                verification=dict(schema=1,driver="scripts/verify_assignment.py",stages=stages))
+for current,cargo in ((False,None),(False,"pa46"),(True,"pa45")):
+    r = release(current,cargo)
+    assert validate_course(r)==("pa46" if current else "pa45")
+    cfg = config_for("v1opus",Path("."),r,"export","scaffold")
+    assert cfg["stopAfterStage"]==cfg["sourceRelease"]["requiredThrough"]==("pa46" if cargo else "pa45")
+r["verification"]["stages"]["pa46"]["gates"]["self-hosting"]["ladder_checks"].remove("cargo:pa45")
+try: validate_course(r)
+except ValueError: pass
+else: raise AssertionError("missing Cargo")
+for previous,expected in ((34,34),(36,34),(37,34),(38,38),(45,45),(46,45)):
+    state=dict(lastExitCode=0,lastTestStatus=dict(allTestsPassed=True,passingThrough=f"pa{previous}"))
+    assert upgrade_state(state,count=46,reordered=True)["activeStage"]==f"pa{expected}"
+print("ok")`);
+  assert.equal(result.trim(), "ok");
 });

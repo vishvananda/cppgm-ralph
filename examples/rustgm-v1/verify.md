@@ -8,8 +8,9 @@ The full check also runs when a new export replaces previously graded
 assignments. Do not carry over passes from another release. Ralph queues
 earlier failing assignments for separate repairs.
 
-At PA37 inspect the strict self-hosting receipts and PA1–24 stage 1 ladder.
-At PA45 inspect the complete stage 1 ladder, comparison and negative controls.
+When the pinned stage requires self-hosting, inspect its stage 1 ladder,
+strict comparison and negative controls. Require the full declared set of
+ordinary groups for the complete ladder, including Cargo when present.
 Use the shipped LowIR compatibility flags in `spec.md`. Distinguish CPU
 coverage limitations from compiler failures. Record the fix, affected
 interactions and validation in the notes and commit a clean worktree.

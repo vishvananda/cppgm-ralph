@@ -80,23 +80,29 @@ test("RustGM allows content corrections to pinned reference sidecars", t => {
   assert.deepEqual(JSON.parse(result.stdout), sidecars.map(name => `pa13/tests/${name}`).sort());
 });
 
-function verificationFixture(t) {
+function verificationFixture(t, reordered = false) {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "ralph-rustgm-verification-"));
   t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
   const write = (file, content) => fs.writeFileSync(path.join(cwd, file), content);
   const cases = {};
   const stages = {};
-  for (let id = 1; id <= 45; ++id) {
+  for (let id = 1; id <= (reordered ? 46 : 45); ++id) {
     const pa = "pa" + id;
-    const full = ({
+    const moved = {36: ["host-tools"], 37: ["consumers"], 45: ["cargo"], 46: ["text", "hosted", "self-hosting"]};
+    const full = (reordered && moved[id]) || (({
       32: ["consumers"], 33: ["consumers"], 34: ["text", "driver"], 35: ["consumers"],
       36: ["consumers"], 37: ["self-hosting"], 38: ["host-tools"], 39: ["host-tools"],
       40: ["text", "native"], 41: ["text", "native"], 42: ["text", "targets", "hosted"],
       43: ["text", "hosted"], 44: ["text", "hosted", "source-transport"],
       45: ["text", "hosted", "self-hosting"],
-    })[id] ?? ["text"];
+    })[id] ?? ["text"]);
     cases[pa] = id === 38 ? 46 : 2;
     const gates = Object.fromEntries(full.map(key => [key, { count: id === 38 ? 49 : 2 }]));
+    if (gates["self-hosting"]) {
+      const early = id === 37;
+      Object.assign(gates["self-hosting"], { ladder: early ? "pa1-pa24" : "complete",
+        ladder_checks: Array.from({ length: early ? 24 : 62 }, (_, i) => "text:pa" + (i + 1)) });
+    }
     stages[pa] = { full, ordinary: full.filter(g => g !== "self-hosting"), gates };
   }
   const driver = "scripts/verify_assignment.py";
@@ -138,8 +144,9 @@ for gate in gates:
      dict(check="text:pa12",cases=[],log="obj/pa37/text-pa12")]
   row["stages"]=dict(stage=stage,passed=True,stage0_sha256=seed,artifact="lowir",optimization=3,
    stage1={"reused":True},stage2={"reused":True},ladder=dict(passed=True,through=23 if bad=="short" else 24),
-   full_ladder=dict(passed=True,total=62),comparison=dict(bringup_records=0,outputs={"object":{"sha256":"o"}},linked_compiler={"sha256":"l"}),
+   full_ladder=dict(passed=True,total=61 if bad=="short" else 62),comparison=dict(bringup_records=0,outputs={"object":{"sha256":"o"}},linked_compiler={"sha256":"l"}),
    negative_controls=dict(perturbed_stage2_rejected=True,bringup_record_rejected=bad!="controls"))
+  if stage=="pa46":row["stages"]["scope"]="bootstrap" if bad=="bootstrap" else "complete"
  rows.append(row)
 ok=all(r["passed"] for r in rows)
 report=dict(schema=1,mode=mode,stage=stage,required=full,selected=gates,deferred=[g for g in full if g not in gates],
@@ -265,4 +272,20 @@ test("RustGM requires pinned rustfmt on all compiler sources before sizing and l
   assert.equal(fs.readFileSync(file("src/unreferenced.rs"), "utf8"), "fn packed() {\n    let n = 42;\n}\n");
   assert.equal(fs.readFileSync(file("student.tests/fixture.rs"), "utf8"), packed);
   assert.equal(run("fmt", "--check").status, 0);
+});
+
+test("RustGM cumulative verification defers the only self-host until full PA46", t => {
+  const run = verificationFixture(t, true);
+  const through = run("through", "pa46");
+  assert.equal(through.code, 0, through.output);
+  assert.match(through.calls, /pa36 host-tools full/);
+  assert.match(through.calls, /pa37 consumers full/);
+  assert.match(through.calls, /pa45 cargo full/);
+  assert.deepEqual(through.calls.match(/.*self-hosting.*/g), ["pa46 self-hosting full"]);
+  const ordinary = run("progress", "pa46");
+  assert.equal(ordinary.code, 0, ordinary.output);
+  assert.equal(ordinary.calls, "pa46 text ordinary\npa46 hosted ordinary\n");
+  assert.equal(run("stage", "pa46", "short").code, 1);
+  assert.equal(run("stage", "pa46", "bootstrap").code, 1);
+  assert.equal(run("stage", "pa45", "cargo").code, 1);
 });

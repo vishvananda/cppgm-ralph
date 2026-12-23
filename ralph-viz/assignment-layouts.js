@@ -15,6 +15,20 @@
     "Panic and unwinding", "Edition and attribute closure", "Target-specific closure",
     "Async lowering", "Async ownership", "Frontend acceptance",
   ];
+  // Keep historical comparison IDs stable. The new script, macro and
+  // combined capstone grades have no one-to-one counterpart in v2 or v3.
+  const rustgmCourses = new Map([
+    ["rustgm", rustgmTitles.map((_, index) => index + 1)],
+    ["rustgm-cargo", [...rustgmTitles.map((_, index) => index + 1), 46]],
+    ["rustgm-capstone", [...Array.from({ length: 34 }, (_, index) => index + 1),
+      36, 47, 35, 48, 39, 40, 41, 42, 43, 44, 46, 49]],
+  ]);
+  const rustgmMilestones = [...rustgmTitles, "Cargo builds", "Build scripts",
+    "Procedural macro hosts", "Frontend acceptance and self-hosting"];
+  function isRustgm(layout) {
+    return rustgmCourses.has(normalizeLayoutId(layout));
+  }
+
   const layouts = Object.freeze({
     v2: Object.freeze({
       id: "v2",
@@ -53,14 +67,11 @@
       requiredStageCount: 37,
       optionalStages: Object.freeze(["pa38"]),
     }),
-    rustgm: Object.freeze({
-      id: "rustgm",
-      shortLabel: "RustGM",
-      label: "RustGM assignment order",
-      description: "Rust student compiler from source and tokens through complete self-hosting at PA45",
-      stageCount: rustgmTitles.length,
-      requiredStageCount: rustgmTitles.length,
-    }),
+    ...Object.fromEntries([...rustgmCourses].map(([id, order]) => [id, Object.freeze({
+      id, shortLabel: "RustGM", label: "RustGM assignment order",
+      description: `Rust student compiler through PA${order.length} · ${rustgmMilestones[order.at(-1) - 1]}`,
+      stageCount: order.length, requiredStageCount: order.length,
+    })])),
   });
 
   function normalizeLayoutId(value, fallback = "v2") {
@@ -85,7 +96,7 @@
 
   function preferredLayout(runs = []) {
     const ids = runs.map(run => normalizeLayoutId(run.layout ?? run.assignmentLayout));
-    if (ids.length && ids.every(id => id === "rustgm")) return "rustgm";
+    if (ids.length && ids.every(isRustgm)) return "rustgm";
     return ids.includes("v9") ? "v9" : ids.includes("v5") ? "v5" : "v3";
   }
 
@@ -100,9 +111,9 @@
   function canonicalPaNumber(layout, nativePaNumber) {
     const number = Number.parseInt(nativePaNumber, 10);
     const id = normalizeLayoutId(layout);
-    if (id === "rustgm") {
-      return Number.isInteger(number) && number >= 1 && number <= rustgmTitles.length
-        ? rustgmOffset + number : null;
+    if (rustgmCourses.has(id)) {
+      const milestone = rustgmCourses.get(id)[number - 1];
+      return milestone ? rustgmOffset + milestone : null;
     }
     if (id === "v9") {
       if (!Number.isInteger(number) || number < 1 || number > 38) return null;
@@ -131,9 +142,9 @@
   function nativePaNumber(layout, canonicalNumber) {
     const number = Number.parseInt(canonicalNumber, 10);
     const id = normalizeLayoutId(layout);
-    if (id === "rustgm") {
-      return Number.isInteger(number) && number > rustgmOffset &&
-        number <= rustgmOffset + rustgmTitles.length ? number - rustgmOffset : null;
+    if (rustgmCourses.has(id)) {
+      const index = rustgmCourses.get(id).indexOf(number - rustgmOffset);
+      return index < 0 ? null : index + 1;
     }
     if (id === "v9") {
       if (!Number.isInteger(number) || number < 1 || number > 43) return null;
@@ -307,13 +318,22 @@
     // Canonical PA40 is V5's additional compiler-optimization assignment.
     const hasV9 = runs.some((run) => normalizeLayoutId(run.layout) === "v9");
     const hasV5 = hasV9 || runs.some((run) => normalizeLayoutId(run.layout) === "v5");
-    const hasRustgm = runs.some((run) => normalizeLayoutId(run.layout) === "rustgm");
-    const maxThrough = hasRustgm ? rustgmOffset + rustgmTitles.length : 43;
+    const courses = [...new Set(runs.map(run => normalizeLayoutId(run.layout)).filter(isRustgm))]
+      .sort((a, b) => comparisonThrough(b) - comparisonThrough(a));
+    const maxThrough = courses.length ? comparisonThrough(courses[0]) : 43;
     const through = Math.min(maxThrough, paNumber(comparison?.through) ??
-      (hasRustgm ? maxThrough : hasV9 ? 43 : hasV5 ? 40 : 39));
-    const rustgmGroups = hasRustgm ? rustgmTitles.map((title, index) =>
-      milestone([rustgmOffset + index + 1], `RustGM PA${index + 1} · ${title}`)) : [];
-    const hasCppgm = runs.some((run) => normalizeLayoutId(run.layout) !== "rustgm");
+      (courses.length ? maxThrough : hasV9 ? 43 : hasV5 ? 40 : 39));
+    const rustgmGroups = [];
+    const displayed = new Set();
+    for (const course of courses) {
+      rustgmCourses.get(course).forEach((id, index) => {
+        if (displayed.has(id)) return;
+        displayed.add(id);
+        const prefix = course === courses[0] ? "RustGM" : "Earlier RustGM";
+        rustgmGroups.push(milestone([rustgmOffset + id], `${prefix} PA${index + 1} · ${rustgmMilestones[id - 1]}`));
+      });
+    }
+    const hasCppgm = runs.some((run) => !isRustgm(run.layout));
     const groups = view === "rustgm" ? rustgmGroups : hasCppgm ? comparisonGroups(view, hasV5, hasV9) : [];
     if (view === "capabilities") groups.push(...rustgmGroups);
     const included = groups.map((group) => group.canonicalStages.some((canonical) =>
@@ -329,7 +349,7 @@
         return aggregateSources(stages.map((number) => {
           const canonical = canonicalPaNumber(sourceLayout, number);
           const modern = sourceLayout === "v4" || sourceLayout === "v5" || sourceLayout === "v9";
-          const specialTitle = sourceLayout === "rustgm" ? rustgmTitles[number - 1]
+          const specialTitle = isRustgm(sourceLayout) ? rustgmMilestones[canonical - rustgmOffset - 1]
             : modern && number === 8 ? "LowIR model, roundtrip and construction"
             : !modern && canonical === 13 ? "LowIR to CY86"
               : titles[canonical - 1];
@@ -364,6 +384,7 @@
   root.RALPH_ASSIGNMENT_LAYOUT = Object.freeze({
     layouts,
     normalizeLayoutId,
+    isRustgm,
     inferLayoutId,
     descriptor,
     preferredLayout,
